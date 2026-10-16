@@ -13,6 +13,17 @@ export type JobState =
   | "aborted"
   | "orphaned";
 
+export const THINKING_LEVELS = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
 export interface AgentConfig {
   name: AgentName;
   description: string;
@@ -68,12 +79,24 @@ export interface PreparedWorkspace {
   lease?: LeaseHandle;
 }
 
+export interface GoalBinding {
+  version: 1;
+  goalId: string;
+  goalRevision: number;
+  requirementIds: string[];
+  assignment: string;
+  constraints: string[];
+  completionConditions: string[];
+}
+
 export interface DelegatedTask {
   agent: AgentName;
   task: string;
   summary: string;
   model: string;
   workspace: WorkspaceMode;
+  thinking?: ThinkingLevel;
+  goalBinding?: GoalBinding;
 }
 
 export interface CurrentToolSnapshot {
@@ -119,6 +142,7 @@ export interface SubagentJobRecord {
   summary?: string;
   mode: WorkspaceMode;
   model: string;
+  thinking?: ThinkingLevel;
   state: JobState;
   cwd: string;
   sourceRoot: string;
@@ -135,6 +159,7 @@ export interface SubagentJobRecord {
   abortRequestedAt?: string;
   workspace?: WorkspaceRecord;
   leases?: LeaseReference[];
+  goalBinding?: GoalBinding;
 }
 
 export interface ProcessRecord {
@@ -212,6 +237,7 @@ export interface SubagentDetails {
   activities?: ActivityEvent[];
   nextCursor?: number;
   failures?: string[];
+  notes?: string[];
   observation?: WaitObservationDetails;
   resultOutput?: string;
   stats?: unknown;

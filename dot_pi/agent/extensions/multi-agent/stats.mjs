@@ -1,3 +1,9 @@
+import {
+  LEGACY_START_TOOL_NAME,
+  isStartupToolName,
+} from "./startup-contract.mjs";
+
+const LIFECYCLE_TOOL_NAME = LEGACY_START_TOOL_NAME;
 const ACTION_NAMES = new Set(["start", "wait", "status", "result", "abort"]);
 const REFERENCE_ACTION_NAMES = new Set([...ACTION_NAMES, "authorize"]);
 
@@ -72,31 +78,50 @@ function validJobId(value) {
   return typeof value === "string" && value.length > 0;
 }
 
+function validToolCallId(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 function actionName(value) {
   if (value === "wait_many") return "wait";
   return REFERENCE_ACTION_NAMES.has(value) ? value : undefined;
 }
 
-/** Extract unique job IDs and per-job action history from the active parent branch. */
+function isSuccessfulStartResult(message, action) {
+  return (
+    message?.isError !== true &&
+    validToolCallId(message?.toolCallId) &&
+    action === "start" &&
+    (message.toolName === LIFECYCLE_TOOL_NAME || isStartupToolName(message.toolName))
+  );
+}
+
+function isLifecycleReferenceResult(message, action) {
+  return (
+    message?.toolName === LIFECYCLE_TOOL_NAME &&
+    REFERENCE_ACTION_NAMES.has(action)
+  );
+}
+
+/** Extract branch-owned job IDs and parent-observed action history. */
 export function collectSubagentHistory(entries) {
   const jobIds = [];
   const actionEvents = [];
   for (const [entryIndex, entry] of (entries ?? []).entries()) {
     const message = entry?.type === "message" ? entry.message : undefined;
-    if (message?.role !== "toolResult" || message.toolName !== "subagent") {
+    if (message?.role !== "toolResult") continue;
+    const action = actionName(message.details?.action);
+    const startResult = isSuccessfulStartResult(message, action);
+    if (!startResult && !isLifecycleReferenceResult(message, action)) {
       continue;
     }
-    const details = message.details;
-    if (!details || typeof details !== "object" || !Array.isArray(details.jobs)) {
-      continue;
-    }
-    const action = actionName(details.action);
-    if (!action) continue;
+    if (!Array.isArray(message.details?.jobs)) continue;
     const seenActionJobs = new Set();
-    for (const snapshot of details.jobs) {
+    for (const snapshot of message.details.jobs) {
       const id = snapshot?.job?.id;
       if (!validJobId(id)) continue;
-      if (!jobIds.includes(id)) jobIds.push(id);
+      if (startResult && !jobIds.includes(id)) jobIds.push(id);
+      if (!jobIds.includes(id)) continue;
       const eventKey = `${entry.id ?? entryIndex}\u0000${action}\u0000${id}`;
       if (ACTION_NAMES.has(action) && !seenActionJobs.has(eventKey)) {
         actionEvents.push({ jobId: id, action });

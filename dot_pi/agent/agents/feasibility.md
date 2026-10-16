@@ -11,11 +11,21 @@ do not turn feasibility work into an implementation plan or broad redesign.
 
 Runner grants depend on the assigned workspace:
 
-- `research`: `read`, `grep`, `find`, `ls`, `bash`, and `exa_search`, all used
-  read-only.
+- `research`: `read`, `grep`, `find`, `ls`, `bash`, `exa_search`, and
+  `subagent_metrics`, all used read-only. `subagent`, all seven goal tools
+  (`agent_goal`, `agent_goal_set`, `agent_goal_revise`, `agent_goal_record`,
+  `agent_goal_reaccept`, `agent_goal_complete`, and `agent_goal_abandon`), and
+  all four startup tools (`subagent_start`, `subagent_start_many`,
+  `subagent_start_bound`, and `subagent_start_many_bound`) are excluded from
+  child launches, so feasibility work cannot orchestrate jobs or mutate branch
+  goal state.
 - `scratch` or `worktree`: the research tools plus `edit` and `write`. Use write
-  access only for the smallest experiment needed to answer feasibility, inside the
-  assigned writable root.
+  access only for the smallest experiment needed to answer feasibility, inside
+  the assigned writable root.
+
+`subagent_metrics` reads only bounded sanitized historical aggregates. It does
+not grant job orchestration, arbitrary files, code execution, network access, or
+write capability.
 
 Do not claim tools outside the active runner grant. Do not mutate Git state or
 invoke another agent.

@@ -1,14 +1,61 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, watch, access } from "node:fs/promises";
+import { mkdtemp, readFile, rm, watch, access, mkdir, copyFile, symlink, chmod, writeFile } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { PythonKernel } from "../runtime.mjs";
 
-function kernel(t, options) {
-  const instance = new PythonKernel(options);
+const TEST_HOME = process.env.PI_SECURITY_POLICY_HOME || homedir();
+const TEST_PROJECT_ROOT = join(TEST_HOME, "Tools", "pyenvs");
+const DEFAULT_PROJECT = join(TEST_PROJECT_ROOT, "pi-python-repl");
+
+function kernel(t, options = {}) {
+  const instance = new PythonKernel({ projectsRoot: TEST_PROJECT_ROOT, ...options });
   t.after(() => instance.reset("Test cleanup."));
   return instance;
+}
+
+async function linkedEnvironment(project) {
+  const source = join(DEFAULT_PROJECT, ".venv");
+  const venv = join(project, ".venv");
+  await mkdir(join(venv, "bin"), { recursive: true });
+  await copyFile(join(source, "pyvenv.cfg"), join(venv, "pyvenv.cfg"));
+  await symlink(join(source, "bin", "python"), join(venv, "bin", "python"));
+  await symlink(join(source, "lib"), join(venv, "lib"), "dir");
+}
+
+async function temporaryProjects(t) {
+  await mkdir(TEST_PROJECT_ROOT, { recursive: true });
+  const root = await mkdtemp(join(TEST_PROJECT_ROOT, "pi-python-switch-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const outside = await mkdtemp(join(tmpdir(), "pi-python-outside-"));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  const registry = {
+    "pi-python-repl": "pi-python-repl",
+    alpha: "alpha",
+    beta: "beta",
+    missing: "missing",
+    "python-directory": "python-directory",
+    "non-executable": "non-executable",
+    "venv-escape": "venv-escape",
+    escape: "escape",
+  };
+  for (const id of ["pi-python-repl", "alpha", "beta"]) {
+    const project = join(root, id);
+    await mkdir(project);
+    await copyFile(join(DEFAULT_PROJECT, "pyproject.toml"), join(project, "pyproject.toml"));
+    await copyFile(join(DEFAULT_PROJECT, "uv.lock"), join(project, "uv.lock"));
+    await linkedEnvironment(project);
+  }
+  await mkdir(join(root, "missing"));
+  await mkdir(join(root, "python-directory", ".venv", "bin", "python"), { recursive: true });
+  await mkdir(join(root, "non-executable", ".venv", "bin"), { recursive: true });
+  await writeFile(join(root, "non-executable", ".venv", "bin", "python"), "not executable\n");
+  await chmod(join(root, "non-executable", ".venv", "bin", "python"), 0o644);
+  await mkdir(join(root, "venv-escape"));
+  await symlink(outside, join(root, "venv-escape", ".venv"), "dir");
+  await symlink(outside, join(root, "escape"), "dir");
+  return { projectsRoot: root, registry };
 }
 
 async function temporaryDirectory(t) {
@@ -26,7 +73,154 @@ test("lazily starts the uv interpreter and preserves globals and last result", a
   assert.match(status.interpreter, /Tools\/pyenvs\/pi-python-repl\/\.venv\/bin\/python/);
   assert.deepEqual(status.variables, [{ name: "x", type: "int" }]);
   assert.equal(status.history.length, 2);
-  assert.equal(status.project, join(homedir(), "Tools", "pyenvs", "pi-python-repl"));
+  assert.equal(status.projectId, "pi-python-repl");
+  assert.equal(status.project, join(TEST_PROJECT_ROOT, "pi-python-repl"));
+});
+
+test("rejects unknown, injected, and invalid projects without disturbing the active kernel", async (t) => {
+  const projects = await temporaryProjects(t);
+  const k = kernel(t, projects);
+  await k.exec("value = 11", { project: "alpha" });
+  const initial = k.status();
+  const pid = initial.pid;
+  const generation = initial.generation;
+  await assert.rejects(k.exec("value"), /currently.*specify project/);
+  assert.equal(k.status().pid, pid);
+  for (const project of ["unknown", "../alpha", "/tmp/alpha", "alpha/beta", "alpha\\\\beta", "..", "missing", "python-directory", "non-executable", "venv-escape", "escape"]) {
+    await assert.rejects(k.exec("value = 99", { project }), /Python project|registered|environment|ID/);
+    const status = k.status();
+    assert.equal(status.pid, pid, project);
+    assert.equal(status.generation, generation, project);
+    assert.equal(status.projectId, "alpha", project);
+    assert.equal((await k.exec("value", { project: "alpha" })).value, "11");
+  }
+  assert.equal(k.status().projectId, "alpha");
+});
+
+test("cross-project cancellation before reset preserves the active kernel and globals", async (t) => {
+  const projects = await temporaryProjects(t);
+  const k = kernel(t, projects);
+  await k.exec("value = 11", { project: "alpha" });
+  const before = k.status();
+  const controller = new AbortController();
+  const originalDescribe = k._describe.bind(k);
+  k._describe = (projectId) => {
+    const target = originalDescribe(projectId);
+    if (projectId === "beta") controller.abort();
+    return target;
+  };
+  try {
+    await assert.rejects(k.exec("value = 99", { project: "beta", signal: controller.signal }), /globals unchanged/);
+  } finally {
+    k._describe = originalDescribe;
+  }
+  const after = k.status();
+  assert.equal(after.pid, before.pid);
+  assert.equal(after.generation, before.generation);
+  assert.equal(after.projectId, "alpha");
+  assert.equal((await k.exec("value", { project: "alpha" })).value, "11");
+});
+
+test("cross-project cancellation during reset reports cleared and coherent status", async (t) => {
+  const projects = await temporaryProjects(t);
+  const k = kernel(t, projects);
+  await k.exec("value = 11", { project: "alpha" });
+  const before = k.status();
+  const controller = new AbortController();
+  const originalReset = k.reset.bind(k);
+  k.reset = async (...args) => {
+    const reset = originalReset(...args);
+    controller.abort();
+    return reset;
+  };
+  try {
+    await assert.rejects(
+      k.exec("value = 99", { project: "beta", signal: controller.signal }),
+      (error) => {
+        assert.match(error.message, /cancelled.*memory cleared/i);
+        assert.doesNotMatch(error.message, /globals unchanged/);
+        return true;
+      },
+    );
+  } finally {
+    k.reset = originalReset;
+  }
+  const after = k.status();
+  assert.equal(after.running, false);
+  assert.equal(after.busy, false);
+  assert.equal(after.projectId, "alpha");
+  assert.equal(after.project, join(projects.projectsRoot, "alpha"));
+  assert.equal(after.generation, before.generation + 1);
+  assert.deepEqual(after.variables, []);
+  assert.deepEqual(after.history, []);
+  assert.match(after.reason, /cancelled.*project.*alpha.*memory cleared/i);
+  assert.equal((await k.exec("'value' in globals()", { project: "alpha" })).value, "False");
+});
+
+test("switches registered projects with isolated globals, imports, cwd, PID, and status", async (t) => {
+  const projects = await temporaryProjects(t);
+  const cwdA = await temporaryDirectory(t);
+  const cwdB = await temporaryDirectory(t);
+  const k = kernel(t, projects);
+  await k.exec("import math\nimport types\nvalue = 'alpha'\nmodule = types.ModuleType('alpha_module')\nimport os\nos.chdir(" + JSON.stringify(cwdA) + ")\nNone", { project: "alpha", cwd: cwdA });
+  const first = k.status();
+  assert.equal(first.projectId, "alpha");
+  assert.equal(first.cwd, cwdA);
+  assert.ok(first.pid);
+  const generation = first.generation;
+
+  const result = await k.exec("('value' in globals(), 'math' in globals(), 'module' in globals(), '_' in globals())", { project: "beta", cwd: cwdB });
+  assert.equal(result.value, "(False, False, False, False)");
+  const second = k.status();
+  assert.equal(second.projectId, "beta");
+  assert.equal(second.project, join(projects.projectsRoot, "beta"));
+  assert.equal(second.cwd, cwdB);
+  assert.notEqual(second.pid, first.pid);
+  assert.ok(second.generation > generation);
+  assert.equal(second.history.length, 1);
+
+  const back = await k.exec("'value' in globals()", { project: "alpha", cwd: cwdA });
+  assert.equal(back.value, "False");
+  assert.notEqual(k.status().pid, second.pid);
+  assert.equal(k.status().projectId, "alpha");
+});
+
+test("rejects a project switch while busy and reset clears the selected kernel", async (t) => {
+  const projects = await temporaryProjects(t);
+  const k = kernel(t, projects);
+  await k.exec("value = 5", { project: "alpha" });
+  const pending = k.exec("while True: pass", { project: "alpha" });
+  await new Promise((resolveReady) => setImmediate(resolveReady));
+  await assert.rejects(k.exec("1", { project: "beta" }), /busy/);
+  await k.reset("Busy test reset.");
+  await assert.rejects(pending, /memory cleared/);
+  assert.equal(k.status().running, false);
+  assert.equal(k.status().projectId, "alpha");
+  assert.deepEqual(k.status().variables, []);
+  assert.deepEqual(k.status().history, []);
+  assert.equal(k.status().cwd, null);
+  await k.exec("'value' in globals()", { project: "beta" });
+  assert.equal(k.status().projectId, "beta");
+});
+
+test("cleans inherited uv and Python redirect variables before spawning", async (t) => {
+  const projects = await temporaryProjects(t);
+  const redirected = join(projects.projectsRoot, "beta");
+  const environment = {
+    ...process.env,
+    UV_PROJECT_ENVIRONMENT: redirected,
+    UV_TEST_REDIRECT: redirected,
+    VIRTUAL_ENV: redirected,
+    PYTHONHOME: redirected,
+    PYTHONPATH: redirected,
+    PYTHONUSERBASE: redirected,
+  };
+  const k = kernel(t, { ...projects, environment });
+  const cleaned = await k.exec("import os\n{k: os.environ.get(k) for k in ('UV_TEST_REDIRECT', 'PYTHONHOME', 'PYTHONPATH', 'PYTHONUSERBASE') if os.environ.get(k) is not None}", { project: "alpha" });
+  assert.equal(cleaned.value, "{}");
+  assert.match((await k.exec("os.environ.get('VIRTUAL_ENV')", { project: "alpha" })).value, /pi-python-switch-.*alpha.*\.venv/);
+  assert.equal((await k.exec("os.environ.get('UV_PROJECT_ENVIRONMENT')", { project: "alpha" })).value, "");
+  assert.match((await k.exec("import sys\nsys.prefix", { project: "alpha" })).value, /pi-python-switch-.*alpha[\\/]?\.venv/);
 });
 
 test("isolates kernels even when they use the same uv environment", async (t) => {
@@ -120,6 +314,7 @@ test("fake deadline kills the actual worker and invalidates globals", async (t) 
   await k.exec("value = 23");
   const pid = k.status().pid;
   const pending = k.exec("while True: pass");
+  await new Promise((resolveReady) => setImmediate(resolveReady));
   const rejected = assert.rejects(pending, /timed out.*memory cleared/s);
   fire();
   await rejected;
@@ -160,6 +355,7 @@ test("pre-aborted calls and concurrent calls cannot change existing state", asyn
   await assert.rejects(k.exec("x = 9", { signal: controller.signal }), /unchanged/);
   assert.equal((await k.exec("x")).value, "3");
   const pending = k.exec("while True: pass");
+  await new Promise((resolveReady) => setImmediate(resolveReady));
   const rejected = assert.rejects(pending, /memory cleared/);
   await assert.rejects(k.exec("x = 4"), /busy/);
   await k.reset();

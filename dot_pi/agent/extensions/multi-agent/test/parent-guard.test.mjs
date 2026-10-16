@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import test from "node:test";
 import {
   EXPLORATION_BUDGET_LIMIT,
   PARENT_GUARDED_TOOL_NAMES,
   collectBranchDelegation,
   evaluateParentToolCall as evaluateRawParentToolCall,
+  isFinalVerificationBash,
   isNarrowVerificationBash,
+  isParentWorkflowMetadataPath,
   isReadOnlyBash,
 } from "../parent-guard.mjs";
 
@@ -39,6 +44,54 @@ function startCall(id, agent) {
           },
         },
       ],
+    },
+  };
+}
+
+function fixedStartCall(id, name, agent = "scout") {
+  const task = {
+    agent,
+    task: "delegated task",
+    summary: "Delegated task",
+    model: "test/model",
+  };
+  if (name.endsWith("_bound")) {
+    task.goalBinding = {
+      expectedRevision: 1,
+      requirementIds: ["AC-1"],
+      assignment: "Inspect the assigned task.",
+      constraints: ["Remain read-only."],
+      completionConditions: ["Return one result."],
+    };
+  }
+  const argumentsValue = name.includes("_many") ? { tasks: [task] } : task;
+  return {
+    type: "message",
+    id: `${id}-assistant`,
+    message: {
+      role: "assistant",
+      content: [{ type: "toolCall", id, name, arguments: argumentsValue }],
+    },
+  };
+}
+
+function fixedStartResult(
+  id,
+  name,
+  agent,
+  state = "running",
+  isError = false,
+  toolCallId = id,
+) {
+  return {
+    type: "message",
+    id: `${id}-result`,
+    message: {
+      role: "toolResult",
+      toolCallId,
+      toolName: name,
+      isError,
+      details: { action: "start", jobs: [job(id, agent, state)] },
     },
   };
 }
@@ -124,6 +177,53 @@ test("a same-batch subagent start blocks broad sibling tools but not its own sta
   }
 });
 
+test("fixed startup names create pending locks and retained launch ownership", async () => {
+  const variants = [
+    ["subagent_start", "scout"],
+    ["subagent_start_many", "reviewer"],
+    ["subagent_start_bound", "feasibility"],
+    ["subagent_start_many_bound", "scout"],
+  ];
+  for (const [name, agent] of variants) {
+    const id = `${name}-job`;
+    const pending = [user(`${name}-pending-user`), fixedStartCall(id, name, agent)];
+    const pendingState = collectBranchDelegation(pending);
+    assert.deepEqual(pendingState.pendingStarts.map((item) => item.id), [id], name);
+    const pendingBlock = await evaluateParentToolCall(event("read"), { branch: pending });
+    assert.equal(pendingBlock?.block, true, `${name} pending start must block broad calls`);
+
+    const retained = [...pending, fixedStartResult(id, name, agent)];
+    const retainedState = collectBranchDelegation(retained);
+    assert.deepEqual([...retainedState.startedJobIds], [id], name);
+    assert.equal(retainedState.activeJobs.length, 1, name);
+    const activeBlock = await evaluateParentToolCall(event("write"), { branch: retained });
+    assert.equal(activeBlock?.block, true, `${name} result must establish ownership`);
+  }
+});
+
+test("failed fixed startup results and agent_goal observations never establish ownership", async () => {
+  const failed = [
+    user("failed-start-user"),
+    fixedStartCall("failed-start", "subagent_start", "scout"),
+    fixedStartResult("failed-start", "subagent_start", "scout", "running", true),
+  ];
+  const state = collectBranchDelegation(failed);
+  assert.deepEqual([...state.startedJobIds], []);
+  assert.equal(state.activeJobs.length, 0);
+  assert.equal(await evaluateParentToolCall(event("write"), { branch: failed }), undefined);
+});
+
+test("startup results without tool call IDs never establish ownership", async () => {
+  const manual = [
+    user("manual-start-user"),
+    fixedStartResult("manual-start", "subagent_start", "scout", "running", false, ""),
+  ];
+  const state = collectBranchDelegation(manual);
+  assert.deepEqual([...state.startedJobIds], []);
+  assert.equal(state.activeJobs.length, 0);
+  assert.equal(await evaluateParentToolCall(event("write"), { branch: manual }), undefined);
+});
+
 test("unrelated status lookups and terminal branch jobs do not block parent tools", async () => {
   const unrelated = [
     user("unrelated-user"),
@@ -143,6 +243,38 @@ test("unrelated status lookups and terminal branch jobs do not block parent tool
     await evaluateParentToolCall(event("read"), { branch: terminal }),
     undefined,
   );
+});
+
+test("historical agent_goal queries and fixed goal mutations never establish branch job ownership", async () => {
+  const goalResults = [
+    ["agent_goal", "get"],
+    ["agent_goal_set", "set"],
+    ["agent_goal_revise", "revise"],
+    ["agent_goal_record", "record"],
+    ["agent_goal_reaccept", "reaccept"],
+    ["agent_goal_complete", "complete"],
+    ["agent_goal_abandon", "abandon"],
+  ];
+  const branch = [
+    user("goal-observation-user"),
+    ...goalResults.map(([toolName, operation], index) => ({
+      type: "message",
+      id: `goal-observation-${index}`,
+      message: {
+        role: "toolResult",
+        toolCallId: `goal-${operation}`,
+        toolName,
+        details: {
+          operation,
+          audit: { observations: [job("foreign-job", "scout", "running")] },
+        },
+      },
+    })),
+  ];
+  const state = collectBranchDelegation(branch);
+  assert.deepEqual([...state.startedJobIds], []);
+  assert.equal(state.activeJobs.length, 0);
+  assert.equal(await evaluateParentToolCall(event("write"), { branch }), undefined);
 });
 
 test("delegated children bypass parent branch restrictions", async () => {
@@ -596,4 +728,195 @@ test("plans metadata stays writable while an active job blocks other tools", asy
     cwd: "/workspace/project",
   });
   assert.equal(blocked?.block, true);
+});
+
+test("nested Markdown plans stay writable while active and reject escape paths", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-parent-guard-plans-"));
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), "pi-parent-guard-outside-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  t.after(() => fs.rm(outside, { recursive: true, force: true }));
+
+  const nestedPlan = "dot_pi/agent/extensions/multi-agent/plans/approved.md";
+  await fs.mkdir(path.dirname(path.join(root, nestedPlan)), { recursive: true });
+  await fs.mkdir(path.join(root, "plans"), { recursive: true });
+  await fs.symlink(outside, path.join(root, "plans", "outside"), "dir");
+
+  assert.equal(isParentWorkflowMetadataPath(root, "plans/root.md"), true);
+  assert.equal(isParentWorkflowMetadataPath(root, nestedPlan), true);
+  assert.equal(isParentWorkflowMetadataPath(root, `@${nestedPlan}`), true);
+  assert.equal(
+    isParentWorkflowMetadataPath(root, "dot_pi/agent/extensions/multi-agent/plans/write.mjs"),
+    false,
+  );
+  assert.equal(isParentWorkflowMetadataPath(root, path.join(outside, "plan.md")), false);
+  assert.equal(isParentWorkflowMetadataPath(root, "plans/outside/escape.md"), false);
+
+  const branch = workflowBranch("scout", "running");
+  assert.equal(
+    await evaluateParentToolCall(
+      { toolName: "write", input: { path: nestedPlan } },
+      { branch, cwd: root },
+    ),
+    undefined,
+  );
+  const codeWrite = await evaluateParentToolCall(
+    { toolName: "write", input: { path: "dot_pi/agent/extensions/multi-agent/plans/write.mjs" } },
+    { branch, cwd: root },
+  );
+  assert.equal(codeWrite?.block, true);
+  const symlinkWrite = await evaluateParentToolCall(
+    { toolName: "edit", input: { path: "plans/outside/escape.md" } },
+    { branch, cwd: root },
+  );
+  assert.equal(symlinkWrite?.block, true);
+});
+
+test("final verification stays available after exploration budget exhaustion", async () => {
+  const branch = workflowBranch("implementer");
+  const budget = { marker: undefined, used: 0 };
+
+  for (let index = 0; index < EXPLORATION_BUDGET_LIMIT; index += 1) {
+    assert.equal(
+      await evaluateParentToolCall(event("read"), { branch, explorationBudget: budget }),
+      undefined,
+    );
+  }
+  assert.equal(
+    (await evaluateParentToolCall(event("read"), { branch, explorationBudget: budget }))?.block,
+    true,
+  );
+
+  for (const command of [
+    "sha256sum dot_pi/agent/extensions/security/gate.ts",
+    "cmp left.txt right.txt",
+    "git diff --check -- dot_pi/agent/extensions/security/gate.ts",
+    "node --check dot_pi/agent/extensions/multi-agent/parent-guard.mjs",
+  ]) {
+    assert.equal(isFinalVerificationBash(command), true, command);
+    assert.equal(
+      await evaluateParentToolCall(bashEvent(command), {
+        branch,
+        explorationBudget: budget,
+      }),
+      undefined,
+      command,
+    );
+  }
+  assert.equal(budget.used, EXPLORATION_BUDGET_LIMIT + 1);
+
+  const arbitraryNode = await evaluateParentToolCall(
+    bashEvent("node script.mjs --check"),
+    { branch, explorationBudget: budget },
+  );
+  assert.equal(arbitraryNode?.block, true);
+});
+
+test("final verification permits only bounded integrity and syntax commands", () => {
+  for (const command of [
+    "sha256sum source.mjs",
+    "cmp -s first.mjs second.mjs",
+    "git diff --check",
+    "git diff --check -- source.mjs test/source.test.mjs",
+    "node --check source.mjs",
+  ]) {
+    assert.equal(isFinalVerificationBash(command), true, command);
+  }
+
+  for (const command of [
+    "sha256sum",
+    "sha256sum --check hashes.txt",
+    "cmp first.mjs second.mjs third.mjs",
+    "cmp -l first.mjs second.mjs",
+    "git diff --check --output=out.patch",
+    "node script.mjs --check",
+    "node --check source.mjs | tee output.txt",
+    "node --check source.mjs > output.txt",
+    "node --check $(command)",
+  ]) {
+    assert.equal(isFinalVerificationBash(command), false, command);
+  }
+});
+
+test("final and narrow verification require bare executable tokens", async () => {
+  const branch = workflowBranch("implementer");
+  const budget = { marker: undefined, used: 0 };
+
+  for (let index = 0; index < EXPLORATION_BUDGET_LIMIT; index += 1) {
+    assert.equal(
+      await evaluateParentToolCall(event("read"), { branch, explorationBudget: budget }),
+      undefined,
+    );
+  }
+  assert.equal(
+    (await evaluateParentToolCall(event("read"), { branch, explorationBudget: budget }))?.block,
+    true,
+  );
+
+  const allowedFinal = [
+    "sha256sum source.mjs",
+    "cmp first.mjs second.mjs",
+    "git diff --check",
+    "node --check source.mjs",
+    "bun --check source.mjs",
+  ];
+  for (const command of allowedFinal) {
+    assert.equal(isFinalVerificationBash(command), true, command);
+    assert.equal(isNarrowVerificationBash(command), true, command);
+    assert.equal(
+      await evaluateParentToolCall(bashEvent(command), {
+        branch,
+        explorationBudget: budget,
+      }),
+      undefined,
+      command,
+    );
+  }
+
+  const allowedTests = [
+    "node --test test/source.test.mjs",
+    "bun --test test/source.test.mjs",
+  ];
+  for (const command of allowedTests) {
+    assert.equal(isFinalVerificationBash(command), false, command);
+    assert.equal(isNarrowVerificationBash(command), true, command);
+    assert.equal(
+      await evaluateParentToolCall(bashEvent(command), {
+        branch,
+        explorationBudget: budget,
+      }),
+      undefined,
+      command,
+    );
+  }
+
+  const rejectedFinal = [
+    "./sha256sum source.mjs",
+    "/arbitrary/path/sha256sum source.mjs",
+    "tools\\sha256sum source.mjs",
+    "./node --check source.mjs",
+    "/arbitrary/path/node --check source.mjs",
+    "./bun --check source.mjs",
+    "/arbitrary/path/bun --check source.mjs",
+  ];
+  const rejectedTests = [
+    "./node --test test/source.test.mjs",
+    "/arbitrary/path/node --test test/source.test.mjs",
+    "./bun --test test/source.test.mjs",
+    "/arbitrary/path/bun --test test/source.test.mjs",
+  ];
+
+  for (const command of rejectedFinal) {
+    assert.equal(isFinalVerificationBash(command), false, command);
+    assert.equal(isNarrowVerificationBash(command), false, command);
+  }
+  for (const command of rejectedTests) {
+    assert.equal(isNarrowVerificationBash(command), false, command);
+  }
+  for (const command of [...rejectedFinal, ...rejectedTests]) {
+    const result = await evaluateParentToolCall(bashEvent(command), {
+      branch,
+      explorationBudget: budget,
+    });
+    assert.equal(result?.block, true, command);
+  }
 });

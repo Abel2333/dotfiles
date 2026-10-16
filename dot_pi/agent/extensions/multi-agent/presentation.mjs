@@ -137,7 +137,11 @@ export function formatCompactSnapshot(snapshot, observation) {
     ? ` approval=${approval.id}(${oneLine(approval.ruleName, 80)})`
     : "";
   const errorText = compactError(snapshot);
-  return `job=${job.id} agent=${job.agent} state=${job.state} elapsed=${formatDuration(snapshot.elapsedMs)} activity=${activity} usage=${formatUsage(live.usage)}${marker ? ` observation=${marker}` : ""}${approvalText}${errorText} next=${nextAction(snapshot, observation)}`;
+  const goal = job.goalBinding;
+  const goalText = goal
+    ? ` goal=${oneLine(goal.goalId, 96)}@${number(goal.goalRevision)}`
+    : "";
+  return `job=${job.id} agent=${job.agent} state=${job.state}${goalText} elapsed=${formatDuration(snapshot.elapsedMs)} activity=${activity} usage=${formatUsage(live.usage)}${marker ? ` observation=${marker}` : ""}${approvalText}${errorText} next=${nextAction(snapshot, observation)}`;
 }
 
 /** Render compact one-line-per-job content for status and observation actions. */

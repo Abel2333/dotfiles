@@ -4,6 +4,9 @@ import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { truncateUtf8 } from "./limits.mjs";
+import {
+  CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES,
+} from "./startup-contract.mjs";
 import type {
   AgentConfig,
   DelegatedTask,
@@ -48,14 +51,34 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 }
 
 function toolsFor(task: DelegatedTask): string[] {
-  if (task.agent === "scout") return ["read", "grep", "find", "ls"];
+  if (task.agent === "scout") {
+    return ["read", "grep", "find", "ls", "subagent_metrics"];
+  }
   if (task.agent === "reviewer") {
-    return ["read", "grep", "find", "ls", "bash"];
+    return ["read", "grep", "find", "ls", "bash", "subagent_metrics"];
   }
   if (task.workspace === "research") {
-    return ["read", "grep", "find", "ls", "bash", "exa_search"];
+    return [
+      "read",
+      "grep",
+      "find",
+      "ls",
+      "bash",
+      "exa_search",
+      "subagent_metrics",
+    ];
   }
-  return ["read", "grep", "find", "ls", "bash", "edit", "write", "exa_search"];
+  return [
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "bash",
+    "edit",
+    "write",
+    "exa_search",
+    "subagent_metrics",
+  ];
 }
 
 function dynamicInstructions(
@@ -116,7 +139,34 @@ async function makeRuntimeDirs(
   return dirs;
 }
 
+async function writeFrozenGoalContext(options: {
+  dirs: Record<string, string>;
+  jobId: string;
+  task: DelegatedTask;
+  workspace: PreparedWorkspace;
+}): Promise<string | undefined> {
+  const { dirs, jobId, task, workspace } = options;
+  if (!task.goalBinding) return undefined;
+  const contextPath = path.join(dirs.runtimeRoot, "goal-context.json");
+  const context = {
+    version: 1,
+    jobId,
+    role: task.agent,
+    workspace: task.workspace,
+    sourceRoot: workspace.sourceRoot,
+    writableRoot: workspace.writableRoot ?? "",
+    assignment: task.task,
+    binding: task.goalBinding,
+  };
+  await fs.promises.writeFile(contextPath, `${JSON.stringify(context, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o400,
+  });
+  return contextPath;
+}
+
 export async function prepareAgentLaunch(options: {
+
   jobId: string;
   jobDir: string;
   sessionDir: string;
@@ -139,6 +189,13 @@ export async function prepareAgentLaunch(options: {
   const dirs = await makeRuntimeDirs(jobDir);
   await fs.promises.mkdir(sessionDir, { recursive: true, mode: 0o700 });
 
+  const goalContextPath = await writeFrozenGoalContext({
+    dirs,
+    jobId,
+    task,
+    workspace,
+  });
+
   const promptPath = path.join(dirs.runtimeRoot, "prompt.md");
   const prompt = `${config.systemPrompt}\n${dynamicInstructions(task, workspace)}\n`;
   await fs.promises.writeFile(promptPath, prompt, {
@@ -159,10 +216,11 @@ export async function prepareAgentLaunch(options: {
     sessionName,
     "--model",
     model,
+    ...(task.thinking ? ["--thinking", task.thinking] : []),
     "--tools",
     toolsFor(task).join(","),
     "--exclude-tools",
-    "subagent",
+    CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES.join(","),
     "--extension",
     guardPath,
     "--append-system-prompt",
@@ -189,6 +247,7 @@ export async function prepareAgentLaunch(options: {
       PI_MULTI_AGENT_WRITABLE_ROOT: workspace.writableRoot ?? "",
       PI_MULTI_AGENT_RUNTIME_ROOT: dirs.runtimeRoot,
       PI_MULTI_AGENT_JOB_ID: jobId,
+      PI_MULTI_AGENT_GOAL_CONTEXT_PATH: goalContextPath ?? "",
       PI_SECURITY_APPROVAL_DIR:
         task.agent === "implementer" ? path.join(jobDir, "approvals") : "",
       PI_SECURITY_POLICY_HOME: os.homedir(),

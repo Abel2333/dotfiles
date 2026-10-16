@@ -191,17 +191,17 @@ reason = ".env may contain secrets"
 # Bash-side equivalent so `cat .env` etc. cannot bypass the read-tool ask
 [[bash]]
 name = "dotenv-read-bash"
-cmd = ["cat", "bat", "less", "more", "head", "tail", "xxd", "sed", "awk", "rg", "source", "."]
+cmd = ["cat", "bat", "less", "more", "head", "tail", "xxd", "sed", "awk", "rg", "grep", "find", "source", "."]
 args_glob = ["**/.env", "**/.env.*"]
 decision = "ask"
 reason = ".env may contain secrets"
 
-# ════ Tool preference redirects (deny reason is fed back to the model, which retries with the preferred tool) ════
+# ════ Tool preference advisories (same-turn model hints; execution continues) ════
 
 [[bash]]
 name = "prefer-ripgrep"
 cmd = "grep"
-decision = "deny"
+decision = "hint"
 reason = "Tool preference: use rg instead of grep (rg recurses by default; -n line numbers; -g file filter; -e explicit pattern)"
 
 # Guard against rg's -r trap: -r/--replace rewrites matched text, it is NOT recursive
@@ -215,7 +215,7 @@ reason = "rg's -r/--replace rewrites matched text instead of recursing (recursio
 [[bash]]
 name = "prefer-fd"
 cmd = "find"
-decision = "deny"
+decision = "hint"
 reason = "Tool preference: use fd instead of find (fd PATTERN PATH; a plain pattern replaces -name; use fd -x instead of -exec). If a find-only feature is needed, explain why"
 
 # Python is arbitrary local execution; require approval of the exact source.

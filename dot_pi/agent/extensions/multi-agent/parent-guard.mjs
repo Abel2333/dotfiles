@@ -1,4 +1,12 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+  LEGACY_START_TOOL_NAME,
+  isStartupToolName,
+  startupToolVariant,
+} from "./startup-contract.mjs";
+
+const LIFECYCLE_TOOL_NAME = LEGACY_START_TOOL_NAME;
 
 export const PARENT_GUARDED_TOOL_NAMES = new Set([
   "read",
@@ -109,6 +117,7 @@ const TIMEOUT_FLAGS = new Set([
   "--foreground",
   "--preserve-status",
 ]);
+const MAX_FINAL_VERIFICATION_PATHS = 8;
 
 function asObject(value) {
   return value && typeof value === "object" ? value : undefined;
@@ -182,28 +191,56 @@ function hasFdExecFlag(words) {
   );
 }
 
-function actionFromInput(input) {
+function detailAction(input) {
   const value = asObject(input);
-  if (!value) return undefined;
-  if (typeof value.action === "string") return value.action;
-  if (value.agent || value.task || Array.isArray(value.tasks)) return "start";
-  return undefined;
+  return typeof value?.action === "string" ? value.action : undefined;
 }
 
-function startRoles(input) {
-  if (actionFromInput(input) !== "start") return [];
+function singleStartRoles(value) {
+  const agent = asNonEmptyString(value?.agent);
+  const task = asNonEmptyString(value?.task);
+  return agent && task && SUPPORTED_ROLES.has(agent) ? [agent] : [];
+}
+
+function manyStartRoles(value) {
+  if (!Array.isArray(value?.tasks) || value.tasks.length < 1 || value.tasks.length > 2) {
+    return [];
+  }
+  const roles = value.tasks.map((candidate) => singleStartRoles(asObject(candidate)));
+  if (roles.some((item) => item.length !== 1)) return [];
+  return [...new Set(roles.flat())];
+}
+
+function startRoles(toolName, input) {
   const value = asObject(input);
   if (!value) return [];
-  const roles = [];
-  const single = asNonEmptyString(value.agent);
-  if (single && SUPPORTED_ROLES.has(single)) roles.push(single);
-  if (Array.isArray(value.tasks)) {
-    for (const task of value.tasks) {
-      const role = asNonEmptyString(asObject(task)?.agent);
-      if (role && SUPPORTED_ROLES.has(role)) roles.push(role);
-    }
+  if (toolName === LIFECYCLE_TOOL_NAME) {
+    if (detailAction(value) !== "start") return [];
+    return Array.isArray(value.tasks)
+      ? manyStartRoles(value)
+      : singleStartRoles(value);
   }
-  return [...new Set(roles)];
+  const variant = startupToolVariant(toolName);
+  if (!variant) return [];
+  return variant.many ? manyStartRoles(value) : singleStartRoles(value);
+}
+
+function isSuccessfulStartupResult(message, action) {
+  if (message?.isError === true || !asNonEmptyString(message?.toolCallId)) {
+    return false;
+  }
+  if (action !== "start") return false;
+  return (
+    message.toolName === LIFECYCLE_TOOL_NAME ||
+    isStartupToolName(message.toolName)
+  );
+}
+
+function isLifecycleJobResult(message, action) {
+  return (
+    message?.toolName === LIFECYCLE_TOOL_NAME &&
+    JOB_REFERENCE_ACTIONS.has(action)
+  );
 }
 
 function toolResultIds(entries) {
@@ -230,9 +267,9 @@ function pendingStartCalls(entries) {
     if (!Array.isArray(message.content)) continue;
     for (const block of message.content) {
       const call = asObject(block);
-      if (call?.type !== "toolCall" || call.name !== "subagent") continue;
+      if (call?.type !== "toolCall") continue;
       const id = asNonEmptyString(call.id);
-      const roles = startRoles(call.arguments);
+      const roles = startRoles(call.name, call.arguments);
       if (!id || roles.length === 0 || completed.has(id)) continue;
       pending.push({ id, roles });
     }
@@ -326,15 +363,18 @@ export function collectBranchDelegation(entries) {
     const message = asObject(asObject(entry)?.message);
     if (
       asObject(entry)?.type !== "message" ||
-      message?.role !== "toolResult" ||
-      message.toolName !== "subagent"
+      message?.role !== "toolResult"
     ) {
       continue;
     }
-    const action = actionFromInput(message.details);
+    const action = detailAction(message.details);
+    const startupResult = isSuccessfulStartupResult(message, action);
+    if (!startupResult && !isLifecycleJobResult(message, action)) {
+      continue;
+    }
     const snapshots = jobSnapshots(message.details);
     observedSnapshots.push(snapshots);
-    if (action !== "start") continue;
+    if (!startupResult) continue;
     for (const job of snapshots) {
       branchJobIds.add(job.id);
       startedJobIds.add(job.id);
@@ -396,20 +436,71 @@ function pathInside(root, candidate) {
   );
 }
 
+function hasPlansDirectory(root, target) {
+  return path.relative(root, target).split(path.sep).includes("plans");
+}
+
+function hasSymlinkPathSegment(root, target) {
+  const relative = path.relative(root, target);
+  let current = root;
+  for (const segment of relative.split(path.sep)) {
+    if (!segment) continue;
+    current = path.join(current, segment);
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) return true;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "ENOENT") {
+        return false;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Report whether a write target is parent-owned workflow metadata.
  *
- * Plans are the only project-local metadata exception. Keeping this list narrow
- * prevents a workflow from bypassing the strict boundary through a broad
- * configuration-directory exception.
+ * Only Markdown files below a plans directory are metadata. Existing symlinks
+ * are rejected so a lexical in-worktree path cannot redirect a parent write.
  */
 export function isParentWorkflowMetadataPath(cwd, inputPath) {
   if (typeof cwd !== "string" || !cwd || typeof inputPath !== "string") {
     return false;
   }
+  const root = path.resolve(cwd);
   const raw = inputPath.startsWith("@") ? inputPath.slice(1) : inputPath;
-  const target = path.resolve(cwd, raw);
-  return pathInside(path.resolve(cwd, "plans"), target);
+  const target = path.resolve(root, raw);
+  if (
+    path.extname(target) !== ".md" ||
+    !pathInside(root, target) ||
+    !hasPlansDirectory(root, target)
+  ) {
+    return false;
+  }
+
+  // Synthetic callers may use a non-existent cwd, but a real workspace must
+  // prove that no existing component redirects outside its canonical root.
+  if (!fs.existsSync(root)) return true;
+  if (hasSymlinkPathSegment(root, target)) return false;
+  try {
+    return pathInside(fs.realpathSync(root), fs.realpathSync(target));
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") {
+      let existing = target;
+      while (!fs.existsSync(existing)) {
+        const parent = path.dirname(existing);
+        if (parent === existing) return false;
+        existing = parent;
+      }
+      try {
+        return pathInside(fs.realpathSync(root), fs.realpathSync(existing));
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
 }
 
 /** Return true for shell commands that are constrained to inspection only. */
@@ -532,13 +623,70 @@ function isPackageManagerInvocation(executable, args) {
   return false;
 }
 
+function isBoundedWorkspacePath(value) {
+  return (
+    typeof value === "string" &&
+    Boolean(value) &&
+    !value.startsWith("-") &&
+    !value.startsWith("~") &&
+    !path.isAbsolute(value) &&
+    !path.win32.isAbsolute(value) &&
+    !value.split(/[\\/]+/u).includes("..") &&
+    !/[?*\[\]{}]/u.test(value)
+  );
+}
+
+function hasBoundedWorkspacePaths(paths, minimum, maximum) {
+  return (
+    paths.length >= minimum &&
+    paths.length <= maximum &&
+    paths.every(isBoundedWorkspacePath)
+  );
+}
+
+function isNodeCheckInvocation(args) {
+  return args.length === 2 && args[0] === "--check" && isBoundedWorkspacePath(args[1]);
+}
+
+function isGitDiffCheckInvocation(words) {
+  if (words[0] !== "git") return false;
+  const args = words.slice(1);
+  if (args[0] !== "diff" || args[1] !== "--check") return false;
+  if (args.length === 2) return true;
+  return (
+    args[2] === "--" &&
+    hasBoundedWorkspacePaths(
+      args.slice(3),
+      1,
+      MAX_FINAL_VERIFICATION_PATHS,
+    )
+  );
+}
+
+function isFinalVerificationInvocation(words) {
+  if (words.length === 0) return false;
+  const executable = words[0];
+  const args = words.slice(1);
+  if (executable === "sha256sum") {
+    return hasBoundedWorkspacePaths(args, 1, MAX_FINAL_VERIFICATION_PATHS);
+  }
+  if (executable === "cmp") {
+    const files = args[0] === "-s" ? args.slice(1) : args;
+    return hasBoundedWorkspacePaths(files, 2, 2);
+  }
+  if (executable === "node" || executable === "bun") {
+    return isNodeCheckInvocation(args);
+  }
+  return isGitDiffCheckInvocation(words);
+}
+
 function isTestInvocation(words) {
   if (words.length === 0) return false;
   const executable = path.basename(words[0]);
   const args = words.slice(1);
   if (hasForbiddenVerificationFlag(args)) return false;
-  if (executable === "node" || executable === "bun") {
-    return args.includes("--test") || args.includes("--check");
+  if (words[0] === "node" || words[0] === "bun") {
+    return args[0] === "--test" || isNodeCheckInvocation(args);
   }
   if (executable === "uv") return isUvInvocation(args);
   if (
@@ -593,42 +741,67 @@ function timeoutInnerWords(args) {
   return inner.length ? inner : undefined;
 }
 
+function parseNarrowVerificationBash(command) {
+  if (typeof command !== "string" || !command.trim()) return undefined;
+  if (/[\n\r`<>()]/.test(command)) return undefined;
+  if (/\$\(|\$\{/.test(command)) return undefined;
+  if (/[|;]/.test(command)) return undefined;
+
+  const segments = command.split("&&");
+  const ampersands = (command.match(/&/g) ?? []).length;
+  if (segments.length > 2 || ampersands !== (segments.length - 1) * 2) {
+    return undefined;
+  }
+
+  let rest = command.trim();
+  const hasDirectoryChange = segments.length === 2;
+  if (hasDirectoryChange) {
+    const prefix = shellWords(segments[0].trim());
+    if (prefix.length !== 2 || prefix[0] !== "cd") return undefined;
+    rest = segments[1].trim();
+    if (!rest) return undefined;
+  }
+
+  const words = shellWords(rest);
+  return words.length === 0 ? undefined : { words, hasDirectoryChange };
+}
+
+/**
+ * Return true for a bounded integrity or syntax check that cannot execute code.
+ *
+ * These commands intentionally have no `cd`, pipeline, redirection, shell
+ * substitution, option forwarding, or unbounded path expansion support.
+ */
+export function isFinalVerificationBash(command) {
+  const parsed = parseNarrowVerificationBash(command);
+  return Boolean(
+    parsed &&
+      !parsed.hasDirectoryChange &&
+      isFinalVerificationInvocation(parsed.words),
+  );
+}
+
 /**
  * Permit one narrow verification command, optionally prefixed by a single
  * `cd <dir> &&`, and `timeout` wrapping one test invocation.
  *
  * Any further chaining, piping, redirection, substitution, subshell, or
- * background syntax is rejected so a verification allowlist entry cannot smuggle
- * a second command.
+ * background syntax is rejected so a verification allowlist entry cannot
+ * smuggle a second command.
  */
 export function isNarrowVerificationBash(command) {
-  if (typeof command !== "string" || !command.trim()) return false;
-  if (/[\n\r`<>()]/.test(command)) return false;
-  if (/\$\(|\$\{/.test(command)) return false;
-  if (/[|;]/.test(command)) return false;
-
-  const segments = command.split("&&");
-  const ampersands = (command.match(/&/g) ?? []).length;
-  if (segments.length > 2 || ampersands !== (segments.length - 1) * 2) {
-    return false;
-  }
-
-  let rest = command.trim();
-  if (segments.length === 2) {
-    const prefix = shellWords(segments[0].trim());
-    if (prefix.length !== 2 || prefix[0] !== "cd") return false;
-    rest = segments[1].trim();
-    if (!rest) return false;
-  }
-
-  const words = shellWords(rest);
-  if (words.length === 0) return false;
+  const parsed = parseNarrowVerificationBash(command);
+  if (!parsed) return false;
+  const { words, hasDirectoryChange } = parsed;
   const executable = path.basename(words[0]);
   if (executable === "timeout") {
     const inner = timeoutInnerWords(words.slice(1));
     return inner !== undefined && isTestInvocation(inner);
   }
-  return isTestInvocation(words);
+  return (
+    isTestInvocation(words) ||
+    (!hasDirectoryChange && isFinalVerificationInvocation(words))
+  );
 }
 
 function activeJobLabels(state) {
@@ -679,27 +852,29 @@ function workflowBlockReason(state, toolName) {
 function explorationBlockReason() {
   return [
     `Parent broad exploration is blocked after a delegated result in this user turn (${EXPLORATION_BUDGET_LIMIT} direct broad calls allowed).`,
-    "Start a targeted scout with subagent action=start (agent=scout) for deeper exploration,",
+    "Start a targeted scout with subagent_start (agent=scout) for deeper exploration,",
     "or use narrow test/lint commands and plans/ updates directly.",
   ].join(" ");
 }
 
 function terminalResultMarker(entries) {
   const branch = Array.isArray(entries) ? entries : [];
+  const ownedJobIds = new Set();
   let marker;
   for (let index = 0; index < branch.length; index += 1) {
     const entry = branch[index];
     const message = asObject(asObject(entry)?.message);
-    if (
-      asObject(entry)?.type !== "message" ||
-      message?.role !== "toolResult" ||
-      message.toolName !== "subagent"
-    ) {
+    if (asObject(entry)?.type !== "message" || message?.role !== "toolResult") {
       continue;
     }
-    const snapshots = jobSnapshots(message.details);
-    if (snapshots.some((job) => TERMINAL_JOB_STATES.has(job.state))) {
-      marker = asNonEmptyString(asObject(entry)?.id) ?? `entry-${index}`;
+    const action = detailAction(message.details);
+    const startupResult = isSuccessfulStartupResult(message, action);
+    if (!startupResult && !isLifecycleJobResult(message, action)) continue;
+    for (const job of jobSnapshots(message.details)) {
+      if (startupResult) ownedJobIds.add(job.id);
+      if (ownedJobIds.has(job.id) && TERMINAL_JOB_STATES.has(job.state)) {
+        marker = asNonEmptyString(asObject(entry)?.id) ?? `entry-${index}`;
+      }
     }
   }
   return marker;
@@ -743,9 +918,13 @@ export async function evaluateParentToolCall(event, options = {}) {
 
   const turnEntries = currentUserTurnEntries(branch);
   const terminalMarker = terminalResultMarker(turnEntries);
+  const finalVerification =
+    toolName === "bash" && isFinalVerificationBash(input?.command);
   const exploration =
     EXPLORATION_TOOL_NAMES.has(toolName) ||
-    (toolName === "bash" && isReadOnlyBash(input?.command));
+    (toolName === "bash" &&
+      !finalVerification &&
+      isReadOnlyBash(input?.command));
   let explorationSlot = 0;
   if (
     explorationBudget &&
@@ -789,6 +968,7 @@ export async function evaluateParentToolCall(event, options = {}) {
   const workflowState = { ...turnState, failedImplementerJobIds };
 
   if (toolName === "bash") {
+    if (finalVerification) return undefined;
     if (isReadOnlyBash(input?.command)) {
       return explorationSlot > EXPLORATION_BUDGET_LIMIT
         ? { block: true, reason: explorationBlockReason(), state: workflowState }

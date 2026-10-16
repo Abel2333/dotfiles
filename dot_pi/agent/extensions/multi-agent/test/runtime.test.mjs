@@ -117,19 +117,24 @@ import multiAgent from ${JSON.stringify(INDEX_PATH)};
 const firstId = ${JSON.stringify(firstId)};
 const secondId = ${JSON.stringify(secondId)};
 const resultPath = ${JSON.stringify(resultPath)};
-let registeredTool;
+const registeredTools = new Map();
 multiAgent({
   on() {},
-  registerTool(tool) { registeredTool = tool; },
+  registerTool(tool) { registeredTools.set(tool.name, tool); },
   registerCommand() {},
 });
-const toolEntry = (id, action, jobs) => ({
+const registeredTool = registeredTools.get("subagent");
+const startupTool = registeredTools.get("subagent_start");
+const manyStartupTool = registeredTools.get("subagent_start_many");
+const metricsTool = registeredTools.get("subagent_metrics");
+const toolEntry = (id, action, jobs, toolName = "subagent") => ({
   type: "message",
   id,
   timestamp: "2026-01-01T00:00:00.000Z",
   message: {
     role: "toolResult",
-    toolName: "subagent",
+    toolCallId: id,
+    toolName,
     content: [],
     details: { action, jobs: jobs.map((jobId) => ({ job: { id: jobId } })) },
   },
@@ -152,6 +157,7 @@ const branch = [
     },
   },
   toolEntry("start", "start", [firstId]),
+  toolEntry("start-many", "start", [secondId], "subagent_start_many"),
   toolEntry("status", "status", [firstId]),
   toolEntry("wait", "wait", [firstId, secondId]),
   toolEntry("result", "result", [firstId]),
@@ -172,12 +178,18 @@ const zeroWait = await registeredTool.execute("wait-zero", { action: "wait", job
 let updateCount = 0;
 const manyWait = await registeredTool.execute("many", { action: "wait_many", jobIds: [firstId, firstId, secondId] }, undefined, () => { updateCount += 1; }, ctx);
 const stats = await registeredTool.execute("stats", { action: "stats" }, undefined, undefined, ctx);
+const metrics = await metricsTool.execute("metrics", { limit: 2 }, undefined, undefined, ctx);
+let metricsPathError = "";
+try {
+  await metricsTool.execute("metrics-path", { path: "/etc/passwd" }, undefined, undefined, ctx);
+} catch (error) {
+  metricsPathError = error instanceof Error ? error.message : String(error);
+}
 const jobsRoot = ${JSON.stringify(path.join(root, "agent", "subagent-sessions"))};
 const beforeMissingModel = fs.readdirSync(jobsRoot).sort();
 let missingModel = "";
 try {
-  await registeredTool.execute("missing-model", {
-    action: "start",
+  await startupTool.execute("missing-model", {
     agent: "scout",
     task: "Inspect the repository without changing files.",
     summary: "Missing model",
@@ -187,8 +199,7 @@ try {
 }
 let blankModel = "";
 try {
-  await registeredTool.execute("blank-model", {
-    action: "start",
+  await startupTool.execute("blank-model", {
     agent: "scout",
     task: "Inspect the repository without changing files.",
     summary: "Blank model",
@@ -198,11 +209,49 @@ try {
   blankModel = error instanceof Error ? error.message : String(error);
 }
 const afterMissingModel = fs.readdirSync(jobsRoot).sort();
+const beforeInvalidThinking = fs.readdirSync(jobsRoot).sort();
+let invalidThinking = "";
+try {
+  await startupTool.execute("invalid-thinking", {
+    agent: "scout",
+    task: "Inspect the repository without changing files.",
+    summary: "Invalid thinking",
+    model: "test/parent",
+    thinking: "turbo",
+  }, undefined, undefined, ctx);
+} catch (error) {
+  invalidThinking = error instanceof Error ? error.message : String(error);
+}
+const afterInvalidThinking = fs.readdirSync(jobsRoot).sort();
+const beforeParallelInvalidThinking = fs.readdirSync(jobsRoot).sort();
+let parallelInvalidThinking = "";
+try {
+  await manyStartupTool.execute("parallel-invalid-thinking", {
+    tasks: [
+      {
+        agent: "scout",
+        task: "Inspect the repository without changing files.",
+        summary: "Invalid parallel thinking",
+        model: "test/parent",
+        thinking: "turbo",
+      },
+      {
+        agent: "reviewer",
+        task: "Review the repository without changing files.",
+        summary: "Valid parallel thinking",
+        model: "test/parent",
+        thinking: "low",
+      },
+    ],
+  }, undefined, undefined, ctx);
+} catch (error) {
+  parallelInvalidThinking = error instanceof Error ? error.message : String(error);
+}
+const afterParallelInvalidThinking = fs.readdirSync(jobsRoot).sort();
 const beforePreflight = fs.readdirSync(jobsRoot).sort();
 let preflight = "";
 try {
-  await registeredTool.execute("preflight", {
-    action: "start",
+  await startupTool.execute("preflight", {
     agent: "implementer",
     task: "Please run git commit -m finish after testing.",
     summary: "Commit work",
@@ -214,6 +263,8 @@ try {
 const afterPreflight = fs.readdirSync(jobsRoot).sort();
 fs.writeFileSync(resultPath, JSON.stringify({
   schema: JSON.stringify(registeredTool.parameters),
+  startupSchema: JSON.stringify(startupTool.parameters),
+  manyStartupSchema: JSON.stringify(manyStartupTool.parameters),
   statusText: text(status),
   statusSessionPath: status.details.jobs[0].job.sessionPath,
   summaryText: text(summary),
@@ -228,10 +279,21 @@ fs.writeFileSync(resultPath, JSON.stringify({
   statsText: text(stats),
   stats: stats.details.stats,
   statsHasUsage: Object.hasOwn(stats, "usage"),
+  registeredToolNames: [...registeredTools.keys()].sort(),
+  metricsText: text(metrics),
+  metrics: metrics.details,
+  metricsSchema: JSON.stringify(metricsTool.parameters),
+  metricsPathError,
   missingModel,
   blankModel,
   beforeMissingModel,
   afterMissingModel,
+  invalidThinking,
+  beforeInvalidThinking,
+  afterInvalidThinking,
+  parallelInvalidThinking,
+  beforeParallelInvalidThinking,
+  afterParallelInvalidThinking,
   preflight,
   beforePreflight,
   afterPreflight,
@@ -246,9 +308,21 @@ fs.writeFileSync(resultPath, JSON.stringify({
   assert.match(result.schema, /"summary"/);
   assert.match(result.schema, /"full"/);
   assert.match(result.schema, /stats/);
+  assert.doesNotMatch(result.schema, /thinking/);
   const schema = JSON.parse(result.schema);
-  assert.ok(schema.properties.tasks.items.required.includes("model"));
-  assert.ok(!(schema.required ?? []).includes("model"));
+  const startupSchema = JSON.parse(result.startupSchema);
+  const manyStartupSchema = JSON.parse(result.manyStartupSchema);
+  assert.equal(schema.required.includes("action"), true);
+  assert.equal(schema.properties.action.enum.includes("start"), false);
+  for (const field of ["agent", "task", "summary", "model", "thinking", "workspace", "goalBinding", "tasks"]) {
+    assert.equal(Object.hasOwn(schema.properties, field), false, field);
+  }
+  assert.ok(startupSchema.properties.thinking);
+  assert.ok(startupSchema.required.includes("model"));
+  assert.ok(manyStartupSchema.properties.tasks.items.properties.thinking);
+  assert.ok(manyStartupSchema.properties.tasks.items.required.includes("model"));
+  assert.equal(Object.hasOwn(schema.properties, "goalOperation"), false);
+  assert.equal(Object.hasOwn(schema.properties, "goalEvidence"), false);
   assert.doesNotMatch(result.statusText, /sessions|sessionPath/);
   assert.equal(result.statusSessionPath, first.sessionPath);
   assert.match(result.summaryText, /final output summary:/);
@@ -283,6 +357,28 @@ fs.writeFileSync(resultPath, JSON.stringify({
   assert.deepEqual(result.manyJobs, [firstId, secondId]);
   assert.equal(result.updateCount, 1);
   assert.match(result.statsText, /Subagent stats: 2\/2 retained job\(s\) from this active branch\./);
+  assert.deepEqual(result.registeredToolNames, [
+    "agent_goal",
+    "agent_goal_abandon",
+    "agent_goal_complete",
+    "agent_goal_reaccept",
+    "agent_goal_record",
+    "agent_goal_revise",
+    "agent_goal_set",
+    "subagent",
+    "subagent_metrics",
+    "subagent_start",
+    "subagent_start_bound",
+    "subagent_start_many",
+    "subagent_start_many_bound",
+  ]);
+  assert.match(result.metricsText, /Subagent metrics: returned 2\/2 selected job\(s\), matched 2\./);
+  assert.equal(result.metrics.selection.sample.returned, 2);
+  const metricsSchema = JSON.parse(result.metricsSchema);
+  assert.equal(Object.hasOwn(metricsSchema.properties, "storeRoot"), false);
+  assert.equal(Object.hasOwn(metricsSchema.properties, "now"), false);
+  assert.equal(Object.hasOwn(metricsSchema.properties, "path"), false);
+  assert.match(result.metricsPathError, /Unsupported metrics parameter: path/);
   assert.equal(result.stats.child.usage.input, 27);
   assert.equal(result.stats.child.usage.turns, 5);
   assert.equal(result.stats.parent.usage.input, 100);
@@ -290,6 +386,10 @@ fs.writeFileSync(resultPath, JSON.stringify({
   assert.match(result.missingModel, /requires an explicit model/);
   assert.equal(result.blankModel, result.missingModel);
   assert.deepEqual(result.afterMissingModel, result.beforeMissingModel);
+  assert.match(result.invalidThinking, /unsupported thinking level/);
+  assert.deepEqual(result.afterInvalidThinking, result.beforeInvalidThinking);
+  assert.match(result.parallelInvalidThinking, /unsupported thinking level/);
+  assert.deepEqual(result.afterParallelInvalidThinking, result.beforeParallelInvalidThinking);
   assert.match(result.preflight, /cannot request Git mutation/);
   assert.deepEqual(result.afterPreflight, result.beforePreflight);
 });
@@ -341,12 +441,13 @@ import multiAgent from ${JSON.stringify(INDEX_PATH)};
 const completedId = ${JSON.stringify(completedId)};
 const failedId = ${JSON.stringify(failedId)};
 const resultPath = ${JSON.stringify(resultPath)};
-let registeredTool;
+const registeredTools = new Map();
 multiAgent({
   on() {},
-  registerTool(tool) { registeredTool = tool; },
+  registerTool(tool) { registeredTools.set(tool.name, tool); },
   registerCommand() {},
 });
+const registeredTool = registeredTools.get("subagent");
 const ctx = {
   cwd: ${JSON.stringify(root)},
   hasUI: false,
@@ -385,7 +486,7 @@ fs.writeFileSync(resultPath, JSON.stringify({
 
 // Tool registration is the session-wide exposure path: every new session that
 // loads the extension receives these promptGuidelines.
-test("registered subagent tool exposes delegation-first prompt guidelines", { concurrency: 1 }, async (t) => {
+test("registered lifecycle and startup tools expose fixed delegation guidance", { concurrency: 1 }, async (t) => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-ma-guidelines-"));
   t.after(() => fs.promises.rm(root, { recursive: true, force: true }));
   await fs.promises.mkdir(path.join(root, "agent"), { recursive: true });
@@ -396,25 +497,42 @@ test("registered subagent tool exposes delegation-first prompt guidelines", { co
 import * as fs from "node:fs";
 import multiAgent from ${JSON.stringify(INDEX_PATH)};
 const resultPath = ${JSON.stringify(resultPath)};
-let registeredTool;
+const registeredTools = new Map();
 multiAgent({
   on() {},
-  registerTool(tool) { registeredTool = tool; },
+  registerTool(tool) { registeredTools.set(tool.name, tool); },
   registerCommand() {},
 });
+const registeredTool = registeredTools.get("subagent");
 fs.writeFileSync(resultPath, JSON.stringify({
   guidelines: registeredTool.promptGuidelines,
+  toolNames: [...registeredTools.keys()].sort(),
 }));
 `,
   );
   const result = JSON.parse(await fs.promises.readFile(resultPath, "utf8"));
+  assert.deepEqual(result.toolNames, [
+    "agent_goal",
+    "agent_goal_abandon",
+    "agent_goal_complete",
+    "agent_goal_reaccept",
+    "agent_goal_record",
+    "agent_goal_revise",
+    "agent_goal_set",
+    "subagent",
+    "subagent_metrics",
+    "subagent_start",
+    "subagent_start_bound",
+    "subagent_start_many",
+    "subagent_start_many_bound",
+  ]);
   assert.ok(Array.isArray(result.guidelines));
   const delegationDefault = result.guidelines.find(
-    (line) => /action=start/.test(line) && /prefer a subagent/.test(line),
+    (line) => /dedicated startup tool/.test(line) && /subagent_start/.test(line),
   );
   assert.ok(
     delegationDefault,
-    "a guideline must route non-trivial repository work to subagent action=start",
+    "a lifecycle guideline must route non-trivial repository work to a dedicated fixed startup tool",
   );
   assert.match(delegationDefault, /non-trivial repository work/);
   assert.match(delegationDefault, /narrow tasks direct/);

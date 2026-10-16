@@ -121,41 +121,50 @@ function matchToolRule(rule: ToolRule, toolName: string, input: unknown): boolea
 	return Object.entries(rule.where).every(([field, matcher]) => matchValue(matcher, input[field]));
 }
 
-/** Evaluate a tool call against the rules. Returns the first matching rule, or null. */
+/** Evaluate a tool call against the rules. Terminal decisions win over advisory hints. */
 export function evaluate(
 	config: RulesConfig,
 	toolName: string,
 	input: unknown,
 	opts: EvalOptions,
 ): MatchedRule | null {
+	let firstHint: MatchedRule | null = null;
+	const deferHint = (matched: MatchedRule): MatchedRule | null => {
+		if (matched.decision === "hint") {
+			firstHint ??= matched;
+			return null;
+		}
+		return matched;
+	};
+
 	if (toolName === "bash" && isRecord(input) && typeof input.command === "string") {
 		const segments = tokenize(input.command);
 		for (const rule of config.bash) {
 			for (const segment of segments) {
-				if (matchBashRuleOnSegment(rule, segment, segments, opts) !== null) {
-					return {
-						kind: "bash",
-						name: rule.name,
-						decision: rule.decision,
-						reason: rule.reason,
-						detail: segment.tokens.join(" "),
-					};
-				}
+				if (matchBashRuleOnSegment(rule, segment, segments, opts) === null) continue;
+				const terminal = deferHint({
+					kind: "bash",
+					name: rule.name,
+					decision: rule.decision,
+					reason: rule.reason,
+					detail: segment.tokens.join(" "),
+				});
+				if (terminal) return terminal;
 			}
 		}
 	}
 
 	for (const rule of config.tool) {
-		if (matchToolRule(rule, toolName, input)) {
-			return {
-				kind: "tool",
-				name: rule.name,
-				decision: rule.decision,
-				reason: rule.reason,
-				detail: toolName,
-			};
-		}
+		if (!matchToolRule(rule, toolName, input)) continue;
+		const terminal = deferHint({
+			kind: "tool",
+			name: rule.name,
+			decision: rule.decision,
+			reason: rule.reason,
+			detail: toolName,
+		});
+		if (terminal) return terminal;
 	}
 
-	return null;
+	return firstHint;
 }

@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
   type ExtensionAPI,
+  type ExtensionContext,
   getAgentDir,
   getMarkdownTheme,
 } from "@earendil-works/pi-coding-agent";
@@ -11,7 +12,43 @@ import { Type } from "typebox";
 import type { ApprovalRequest } from "../security/approval";
 import { writeLog } from "../security/logger";
 import { findAgent } from "./agents";
-import { evaluateParentToolCall } from "./parent-guard.mjs";
+import {
+  collectBranchDelegation,
+  evaluateParentToolCall,
+} from "./parent-guard.mjs";
+import {
+  BranchGoalStore,
+  abandonGoal,
+  attachGoalJob,
+  bindGoalDispatch,
+  completeGoal,
+  createGoal,
+  goalIdExistsInLineage,
+  pendingRequirementIds,
+  recordGoal,
+  requirementsSatisfied,
+  reviseGoal,
+  validateGoalBinding,
+} from "./goal-state.mjs";
+import {
+  AgentGoalOperationSchemas,
+  GOAL_OPERATIONS,
+  prepareAgentGoalArguments,
+} from "./goal-request";
+import {
+  GOAL_BINDING_LIMITS,
+} from "./goal-binding.mjs";
+import {
+  GOAL_TOOL_NAMES,
+  START_TOOL_NAMES,
+  goalToolOperation,
+} from "./startup-contract.mjs";
+import {
+  GOAL_REMINDER_CUSTOM_TYPE,
+  GoalReminderController,
+  removeGoalReminderMessages,
+  resolveFallbackModelTurns,
+} from "./goal-reminder.mjs";
 import {
   abortJob,
   acquireFeasibilityLease,
@@ -22,6 +59,7 @@ import {
   findJobUsingWorkspace,
   getJobResult,
   getJobSnapshot,
+  getJobSnapshotReadOnly,
   hasActiveFeasibilityJob,
   listJobSnapshots,
   releaseUnstartedLease,
@@ -42,6 +80,12 @@ import {
   aggregateSubagentStats,
   collectSubagentHistory,
 } from "./stats.mjs";
+import {
+  collectSubagentMetrics,
+  formatSubagentMetrics,
+  METRICS_DEFAULT_LIMIT,
+  METRICS_MAX_LIMIT,
+} from "./metrics.mjs";
 import { assertImplementerTaskSafe } from "./task-policy.mjs";
 import { normalizeWaitJobIds } from "./wait-policy.mjs";
 import { resolveRoutedModel } from "./routing.mjs";
@@ -51,10 +95,15 @@ import {
   fallbackSummary,
   normalizeSummary,
 } from "./summary.mjs";
+import {
+  TERMINAL_JOB_STATES,
+  THINKING_LEVELS,
+} from "./types";
 import type {
   AgentConfig,
   AgentName,
   DelegatedTask,
+  GoalBinding,
   JobObservation,
   JobSnapshot,
   JobState,
@@ -62,6 +111,7 @@ import type {
   PreparedWorkspace,
   SubagentDetails,
   SubagentJobRecord,
+  ThinkingLevel,
   WorkspaceMode,
   WorkspaceRecord,
 } from "./types";
@@ -81,8 +131,7 @@ const AGENT_NAMES = [
   "implementer",
 ] as const;
 const WORKSPACE_MODES = ["research", "scratch", "worktree", "project"] as const;
-const ACTIONS = [
-  "start",
+const LIFECYCLE_ACTIONS = [
   "status",
   "wait",
   "wait_many",
@@ -92,6 +141,7 @@ const ACTIONS = [
   "authorize",
   "stats",
 ] as const;
+const READ_ONLY_AGENT_NAMES = ["scout", "reviewer"] as const;
 const MAX_PARALLEL = 2;
 const SUMMARY_SCHEMA = {
   maxLength: SUMMARY_MAX_CHARS,
@@ -105,6 +155,7 @@ const GUARD_PATH = path.join(
 );
 
 const AgentSchema = StringEnum(AGENT_NAMES);
+const ReadOnlyAgentSchema = StringEnum(READ_ONLY_AGENT_NAMES);
 const JobStateSchema = StringEnum(
   ["queued", "running", "aborting", "completed", "failed", "aborted", "orphaned"] as const,
 );
@@ -112,28 +163,154 @@ const WorkspaceSchema = StringEnum(WORKSPACE_MODES, {
   description:
     "research is read-only; scratch writes in /tmp; worktree writes in a detached Git worktree; project writes directly in the current Git repository",
 });
-const ActionSchema = StringEnum(ACTIONS, {
-  description:
-    "start, status, wait, wait_many, result, abort, list, authorize, or stats. Legacy start calls may omit action.",
+const ReadOnlyWorkspaceSchema = StringEnum(["research"] as const, {
+  description: "Parallel scout and reviewer tasks use the read-only research workspace.",
 });
+const ThinkingSchema = StringEnum(THINKING_LEVELS, {
+  description:
+    "Optional child reasoning level. Omit it to retain the selected model's existing default.",
+});
+const LifecycleActionSchema = StringEnum(LIFECYCLE_ACTIONS, {
+  description:
+    "status, wait, wait_many, result, abort, list, authorize, or stats. Startup uses one of the dedicated subagent_start tools.",
+});
+const GoalBindingSchema = Type.Object({
+  expectedRevision: Type.Integer({
+    minimum: 1,
+    description: "Current goal revision expected at dispatch; prevents binding a stale assignment.",
+  }),
+  requirementIds: Type.Array(Type.String({ minLength: 1, maxLength: 96 }), {
+    minItems: 1,
+    maxItems: GOAL_BINDING_LIMITS.requirementIds,
+  }),
+  assignment: Type.String({
+    minLength: 1,
+    maxLength: GOAL_BINDING_LIMITS.assignmentCodePoints,
+    description:
+      "Concise child-owned assignment, up to 1024 Unicode code points and 4096 UTF-8 bytes. The full task remains in the frozen runtime context file.",
+  }),
+  constraints: Type.Array(
+    Type.String({
+      minLength: 1,
+      maxLength: GOAL_BINDING_LIMITS.constraintCodePoints,
+    }),
+    {
+      minItems: 1,
+      maxItems: GOAL_BINDING_LIMITS.constraintItems,
+      description:
+        "One to eight constraints, each up to 256 Unicode code points; all entries together may use at most 8192 UTF-8 bytes.",
+    },
+  ),
+  completionConditions: Type.Array(
+    Type.String({
+      minLength: 1,
+      maxLength: GOAL_BINDING_LIMITS.completionConditionCodePoints,
+    }),
+    {
+      minItems: 1,
+      maxItems: GOAL_BINDING_LIMITS.completionConditionItems,
+      description:
+        "One to eight completion conditions, each up to 256 Unicode code points; all entries together may use at most 8192 UTF-8 bytes.",
+    },
+  ),
+}, { additionalProperties: false });
 const ResultViewSchema = StringEnum(["summary", "full"] as const, {
   description:
     "Result content view. summary is compact by default; full returns the existing bounded output.",
 });
+const MetricsParams = Type.Object({
+  jobId: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: 128,
+      pattern: "^[A-Za-z0-9][A-Za-z0-9-]*$",
+      description: "Full safe job ID or a unique safe prefix.",
+    }),
+  ),
+  since: Type.Optional(
+    Type.String({
+      pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{3})?Z$",
+      description: "Inclusive ISO UTC created-at lower bound.",
+    }),
+  ),
+  until: Type.Optional(
+    Type.String({
+      pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{3})?Z$",
+      description: "Inclusive ISO UTC created-at upper bound.",
+    }),
+  ),
+  agent: Type.Optional(AgentSchema),
+  model: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: 256,
+      pattern: "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+      description: "Exact sanitized model identifier.",
+    }),
+  ),
+  state: Type.Optional(JobStateSchema),
+  limit: Type.Optional(
+    Type.Integer({
+      minimum: 1,
+      maximum: METRICS_MAX_LIMIT,
+      default: METRICS_DEFAULT_LIMIT,
+      description: "Newest-first selected job limit; defaults to 20.",
+    }),
+  ),
+});
 
-const ParallelTaskSchema = Type.Object({
+const StartTaskFields = {
   agent: AgentSchema,
   task: Type.String({ description: "Specific task delegated to the agent" }),
   summary: Type.String(SUMMARY_SCHEMA),
   model: Type.String({
+    minLength: 1,
     description:
-      "Required for action=start. Pass the exact model for this task; the parent session model is valid too.",
+      "Required explicit model for this task. The parent session model is valid when passed exactly.",
   }),
+  thinking: Type.Optional(ThinkingSchema),
   workspace: Type.Optional(WorkspaceSchema),
+};
+const ReadOnlyStartTaskFields = {
+  ...StartTaskFields,
+  agent: ReadOnlyAgentSchema,
+  workspace: Type.Optional(ReadOnlyWorkspaceSchema),
+};
+const StartTaskSchema = Type.Object(StartTaskFields, {
+  additionalProperties: false,
 });
+const ReadOnlyStartTaskSchema = Type.Object(ReadOnlyStartTaskFields, {
+  additionalProperties: false,
+});
+const BoundStartTaskSchema = Type.Object({
+  ...StartTaskFields,
+  goalBinding: GoalBindingSchema,
+}, { additionalProperties: false });
+const ReadOnlyBoundStartTaskSchema = Type.Object({
+  ...ReadOnlyStartTaskFields,
+  goalBinding: GoalBindingSchema,
+}, { additionalProperties: false });
+const SubagentStartParams = StartTaskSchema;
+const SubagentStartManyParams = Type.Object({
+  tasks: Type.Array(ReadOnlyStartTaskSchema, {
+    minItems: 1,
+    maxItems: MAX_PARALLEL,
+    description:
+      "One or two parallel read-only scout or reviewer tasks. Each task supplies its own explicit model.",
+  }),
+}, { additionalProperties: false });
+const SubagentStartBoundParams = BoundStartTaskSchema;
+const SubagentStartManyBoundParams = Type.Object({
+  tasks: Type.Array(ReadOnlyBoundStartTaskSchema, {
+    minItems: 1,
+    maxItems: MAX_PARALLEL,
+    description:
+      "One or two parallel read-only scout or reviewer tasks. Every task includes a required frozen goal binding and explicit model.",
+  }),
+}, { additionalProperties: false });
 
 const SubagentParams = Type.Object({
-  action: Type.Optional(ActionSchema),
+  action: LifecycleActionSchema,
   jobId: Type.Optional(
     Type.String({ description: "Full job ID or a unique job ID prefix" }),
   ),
@@ -183,37 +360,56 @@ const SubagentParams = Type.Object({
     Type.Boolean({ description: "List retained history in pages instead of the default active-plus-five view" }),
   ),
   state: Type.Optional(JobStateSchema),
+  role: Type.Optional(AgentSchema),
   session: Type.Optional(
     Type.String({ description: "Filter list by child session directory, path, or job ID (exact match)" }),
   ),
   view: Type.Optional(ResultViewSchema),
-  agent: Type.Optional(AgentSchema),
-  task: Type.Optional(Type.String()),
-  summary: Type.Optional(
-    Type.String({
-      ...SUMMARY_SCHEMA,
-      description:
-        "One-line title (<= 160 chars) for the delegated task, shown to the user in the UI. Required for action=start.",
-    }),
-  ),
-  model: Type.Optional(
-    Type.String({
-      description:
-        "Required for action=start. Pass the exact model for the task; the parent session model is valid too.",
-    }),
-  ),
-  workspace: Type.Optional(WorkspaceSchema),
-  tasks: Type.Optional(
-    Type.Array(ParallelTaskSchema, {
-      maxItems: MAX_PARALLEL,
-      description:
-        "Up to two parallel read-only scout or reviewer tasks. Writable roles require single-task dispatch.",
-    }),
-  ),
-});
+}, { additionalProperties: false });
+
+type MetricsParamsType = {
+  jobId?: string;
+  since?: string;
+  until?: string;
+  agent?: AgentName;
+  model?: string;
+  state?: JobState;
+  limit?: number;
+};
+
+type GoalBindingInput = {
+  expectedRevision: number;
+  requirementIds: string[];
+  assignment: string;
+  constraints: string[];
+  completionConditions: string[];
+};
+
+type StartTask = Omit<DelegatedTask, "goalBinding"> & {
+  goalBinding?: GoalBindingInput;
+};
+
+type StartupTaskParams = {
+  agent: AgentName;
+  task: string;
+  summary?: string;
+  model?: string;
+  thinking?: ThinkingLevel;
+  workspace?: WorkspaceMode;
+  goalBinding?: GoalBindingInput;
+};
+
+type StartupParams = StartupTaskParams | {
+  tasks: StartupTaskParams[];
+};
+
+type StartupShape = {
+  many: boolean;
+  bound: boolean;
+};
 
 type SubagentParamsType = {
-  action?: (typeof ACTIONS)[number];
+  action: (typeof LIFECYCLE_ACTIONS)[number];
   jobId?: string;
   jobIds?: string[];
   requestId?: string;
@@ -224,20 +420,13 @@ type SubagentParamsType = {
   offset?: number;
   history?: boolean;
   state?: JobState;
+  role?: AgentName;
   session?: string;
   view?: "summary" | "full";
-  agent?: AgentName;
-  task?: string;
-  summary?: string;
-  model?: string;
-  workspace?: WorkspaceMode;
-  tasks?: Array<{
-    agent: AgentName;
-    task: string;
-    summary: string;
-    model: string;
-    workspace?: WorkspaceMode;
-  }>;
+};
+
+type InternalGoalRequestParamsType = {
+  request: Record<string, unknown>;
 };
 
 function formatDuration(ms: number): string {
@@ -259,11 +448,21 @@ function normalizeTask(input: {
   task: string;
   summary?: string;
   model?: string;
+  thinking?: ThinkingLevel;
   workspace?: WorkspaceMode;
-}): DelegatedTask {
+  goalBinding?: GoalBindingInput;
+}): StartTask {
   if (typeof input.model !== "string" || input.model.trim() === "") {
     throw new Error(
-      `action=start requires an explicit model for ${input.agent}; pass the desired model, including the parent session model when appropriate.`,
+      `Startup requires an explicit model for ${input.agent}; pass the desired model, including the parent session model when appropriate.`,
+    );
+  }
+  if (
+    input.thinking !== undefined &&
+    !THINKING_LEVELS.some((level) => level === input.thinking)
+  ) {
+    throw new Error(
+      `Startup received an unsupported thinking level: ${String(input.thinking)}`,
     );
   }
   const model = input.model;
@@ -279,7 +478,7 @@ function normalizeTask(input: {
 }
 
 function resolveModel(
-  task: DelegatedTask,
+  task: Pick<DelegatedTask, "agent" | "model">,
   agentModel: string | undefined,
   parentModel: { provider: string; id: string } | undefined,
 ): string {
@@ -315,7 +514,11 @@ function snapshotLine(snapshot: JobSnapshot): string {
     : snapshot.live.currentTool
       ? ` tool:${snapshot.live.currentTool.name} ${snapshot.live.currentTool.summary} (${formatDuration(snapshot.toolElapsedMs ?? 0)})`
       : ` activity:${snapshot.live.activity}`;
-  return `${job.id.slice(0, 12)} ${job.agent} [${job.mode}] ${job.state} ${formatDuration(snapshot.elapsedMs)} "${jobSummary(job)}"${activity}`;
+  const goal = job.goalBinding;
+  const goalText = goal
+    ? ` goal:${goal.goalId}@${goal.goalRevision}`
+    : "";
+  return `${job.id.slice(0, 12)} ${job.agent} [${job.mode}] ${job.state}${goalText} ${formatDuration(snapshot.elapsedMs)} "${jobSummary(job)}"${activity}`;
 }
 
 function snapshotText(
@@ -378,6 +581,13 @@ function snapshotText(
   if (job.sessionPath) lines.push(`session: ${job.sessionPath}`);
   else lines.push(`session directory: ${job.sessionDir}`);
   if (job.workspace) lines.push(`workspace: ${job.workspace.path}`);
+  if (job.goalBinding) {
+    lines.push(
+      `goal: ${job.goalBinding.goalId}`,
+      `dispatched goal revision: ${job.goalBinding.goalRevision}`,
+      `assigned requirement IDs: ${job.goalBinding.requirementIds.join(", ")}`,
+    );
+  }
   if (job.errorMessage || live.errorMessage) {
     lines.push(`error: ${job.errorMessage || live.errorMessage}`);
   }
@@ -411,6 +621,63 @@ function requireJobId(params: SubagentParamsType): string {
 
 function requireJobIds(params: SubagentParamsType): string[] {
   return normalizeWaitJobIds(params.jobIds);
+}
+
+function removeOptionalNulls(
+  input: Record<string, unknown>,
+  keys: readonly string[],
+): Record<string, unknown> {
+  const normalized = { ...input };
+  for (const key of keys) {
+    if (normalized[key] === null) delete normalized[key];
+  }
+  return normalized;
+}
+
+/**
+ * Remove only documented optional strict-mode null placeholders before raw lifecycle validation.
+ *
+ * `action` is required and deliberately remains untouched so a required null
+ * fails the public TypeBox schema instead of becoming an invented default.
+ */
+function prepareSubagentArguments(args: unknown): unknown {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+  return removeOptionalNulls(args as Record<string, unknown>, [
+    "jobId",
+    "jobIds",
+    "requestId",
+    "waitSeconds",
+    "stallSeconds",
+    "cursor",
+    "limit",
+    "offset",
+    "history",
+    "state",
+    "role",
+    "session",
+    "view",
+  ]);
+}
+
+/**
+ * Remove only optional thinking and workspace null placeholders from one fixed startup shape.
+ *
+ * Goal bindings and required task fields remain untouched so malformed bound
+ * requests fail raw validation rather than silently degrading to ordinary work.
+ */
+function prepareStartupArguments(args: unknown, many: boolean): unknown {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+  const root = args as Record<string, unknown>;
+  if (!many) return removeOptionalNulls(root, ["thinking", "workspace"]);
+  const normalized = { ...root };
+  if (Array.isArray(normalized.tasks)) {
+    normalized.tasks = normalized.tasks.map((task) =>
+      task && typeof task === "object" && !Array.isArray(task)
+        ? removeOptionalNulls(task as Record<string, unknown>, ["thinking", "workspace"])
+        : task,
+    );
+  }
+  return normalized;
 }
 
 function selectPendingApproval(
@@ -510,7 +777,7 @@ async function workspaceCleanupBlocker(
 }
 
 async function confirmWorktree(
-  task: DelegatedTask,
+  task: Pick<DelegatedTask, "workspace">,
   cwd: string,
   hasUI: boolean,
   confirm: (title: string, message: string) => Promise<boolean>,
@@ -533,7 +800,7 @@ async function confirmWorktree(
 }
 
 async function confirmProjectExecution(
-  task: DelegatedTask,
+  task: Pick<DelegatedTask, "agent" | "workspace">,
   cwd: string,
   model: string,
   hasUI: boolean,
@@ -566,9 +833,484 @@ async function confirmProjectExecution(
   if (!approved) throw new Error("Project-writing subagent cancelled");
 }
 
-export default function multiAgent(pi: ExtensionAPI) {
+type GoalState = {
+  goalId: string;
+  revision: number;
+  status: "active" | "completed" | "abandoned";
+  objective: string;
+  constraints: string[];
+  requirements: Array<{
+    id: string;
+    description: string;
+    status: "pending" | "satisfied";
+    acceptedEvidenceIds: string[];
+  }>;
+  requirementCatalog: Array<{
+    id: string;
+    description: string;
+  }>;
+  evidence: Array<{
+    id: string;
+    kind: "direct" | "delegated";
+    requirementIds: string[];
+    acceptedRevision: number;
+    jobId?: string;
+    dispatchedRevision?: number;
+  }>;
+  relatedJobs: Array<{
+    jobId: string;
+    dispatchedRevision: number;
+    requirementIds: string[];
+  }>;
+  dispositions: Array<{
+    jobId: string;
+    disposition: "accepted" | "rejected" | "superseded";
+    recordedRevision: number;
+  }>;
+  closedReason?: string;
+};
+
+type GoalAudit = {
+  pendingRequirementIds: string[];
+  observations: JobSnapshot[];
+  activeJobIds: string[];
+  unadjudicatedJobIds: string[];
+  unavailableJobIds: string[];
+  foreignRelatedJobIds: string[];
+  canComplete: boolean;
+};
+
+function asGoalState(value: unknown): GoalState | undefined {
+  return value && typeof value === "object" ? (value as GoalState) : undefined;
+}
+
+function formatGoalAudit(state: GoalState | undefined, audit?: GoalAudit): string {
+  if (!state) return "No goal exists on the current branch.";
+  const lines = [
+    `goal: ${state.goalId}`,
+    `status: ${state.status}`,
+    `revision: ${state.revision}`,
+    `objective: ${state.objective}`,
+  ];
+  if (state.constraints.length) {
+    lines.push(`constraints: ${state.constraints.join(" | ")}`);
+  }
+  lines.push("requirements:");
+  for (const requirement of state.requirements) {
+    const evidence = requirement.acceptedEvidenceIds.length
+      ? ` evidence=${requirement.acceptedEvidenceIds.join(",")}`
+      : "";
+    lines.push(`- ${requirement.id}: ${requirement.status}${evidence} - ${requirement.description}`);
+  }
+  const currentEvidence = state.evidence.filter(
+    (evidence) => evidence.acceptedRevision === state.revision,
+  );
+  lines.push(`current accepted evidence: ${currentEvidence.length}`);
+  if (audit) {
+    lines.push("related jobs:");
+    if (!audit.observations.length) lines.push("- none");
+    const dispositions = new Map(
+      state.dispositions.map((item) => [item.jobId, item.disposition]),
+    );
+    for (const snapshot of audit.observations) {
+      const binding = snapshot.job.goalBinding;
+      const dispatchedRevision = binding?.goalRevision ?? "unknown";
+      lines.push(
+        `- ${snapshot.job.id}: ${snapshot.job.state}; dispatched revision ${dispatchedRevision}; current revision ${state.revision}; disposition ${dispositions.get(snapshot.job.id) ?? "unadjudicated"}`,
+      );
+    }
+    if (audit.foreignRelatedJobIds.length) {
+      lines.push(`branch-foreign related jobs: ${audit.foreignRelatedJobIds.join(", ")}`);
+    }
+    if (audit.unavailableJobIds.length) {
+      lines.push(`unavailable related jobs: ${audit.unavailableJobIds.join(", ")}`);
+    }
+    lines.push(
+      audit.canComplete
+        ? "completion audit: structural conditions satisfied; parent must still make the explicit complete action."
+        : `completion audit: pending requirements=${audit.pendingRequirementIds.join(",") || "none"}; active jobs=${audit.activeJobIds.join(",") || "none"}; unadjudicated results=${audit.unadjudicatedJobIds.join(",") || "none"}.`,
+    );
+  }
+  return truncateUtf8(lines.join("\n"), 24 * 1024, {
+    tailBytes: 4096,
+    reportOmitted: true,
+  });
+}
+
+async function collectGoalAudit(
+  state: GoalState,
+  branch: unknown[],
+): Promise<GoalAudit> {
+  const delegation = collectBranchDelegation(branch);
+  const ownedJobIds = new Set<string>(
+    Array.from(delegation.startedJobIds ?? []) as string[],
+  );
+  const related = new Map(state.relatedJobs.map((item) => [item.jobId, item]));
+  const observations: JobSnapshot[] = [];
+  const unavailableJobIds: string[] = [];
+  const foreignRelatedJobIds = state.relatedJobs
+    .filter((item) => !ownedJobIds.has(item.jobId))
+    .map((item) => item.jobId);
+
+  for (const jobId of ownedJobIds) {
+    let snapshot: JobSnapshot;
+    try {
+      snapshot = await getJobSnapshotReadOnly(jobId);
+    } catch {
+      if (related.has(jobId)) unavailableJobIds.push(jobId);
+      continue;
+    }
+    const binding = snapshot.job.goalBinding;
+    if (binding?.goalId === state.goalId || related.has(jobId)) {
+      observations.push(snapshot);
+    }
+  }
+
+  for (const jobId of related.keys()) {
+    if (!ownedJobIds.has(jobId) && !foreignRelatedJobIds.includes(jobId)) {
+      unavailableJobIds.push(jobId);
+    }
+  }
+
+  const dispositions = new Map(
+    state.dispositions.map((item) => [item.jobId, item.disposition]),
+  );
+  const activeJobIds = observations
+    .filter((snapshot) => !TERMINAL_JOB_STATES.has(snapshot.job.state))
+    .map((snapshot) => snapshot.job.id);
+  const unadjudicatedJobIds = observations
+    .filter(
+      (snapshot) =>
+        TERMINAL_JOB_STATES.has(snapshot.job.state) &&
+        !dispositions.has(snapshot.job.id),
+    )
+    .map((snapshot) => snapshot.job.id);
+  for (const jobId of unavailableJobIds) {
+    if (!dispositions.has(jobId) && !unadjudicatedJobIds.includes(jobId)) {
+      unadjudicatedJobIds.push(jobId);
+    }
+  }
+  return {
+    pendingRequirementIds: pendingRequirementIds(state),
+    observations,
+    activeJobIds,
+    unadjudicatedJobIds,
+    unavailableJobIds,
+    foreignRelatedJobIds,
+    canComplete:
+      state.status === "active" &&
+      requirementsSatisfied(state) &&
+      activeJobIds.length === 0 &&
+      unadjudicatedJobIds.length === 0 &&
+      foreignRelatedJobIds.length === 0,
+  };
+}
+
+function goalDefinitionFromPayload(payload: Record<string, unknown>): {
+  goalId?: string;
+  objective: string | undefined;
+  constraints: string[] | undefined;
+  requirements: Array<{ id: string; description: string }> | undefined;
+  planReference?: string;
+} {
+  return {
+    goalId: payload.goalId as string | undefined,
+    objective: payload.objective as string | undefined,
+    constraints: payload.constraints as string[] | undefined,
+    requirements: payload.requirements as Array<{ id: string; description: string }> | undefined,
+    planReference: payload.planReference as string | undefined,
+  };
+}
+
+type AgentGoalOperation = (typeof GOAL_OPERATIONS)[number];
+
+function goalRequestFromParams(params: InternalGoalRequestParamsType): {
+  operation: AgentGoalOperation;
+  payload: Record<string, unknown>;
+} {
+  const request = params.request;
+  if (!request || typeof request !== "object" || Array.isArray(request)) {
+    throw new Error("Fixed goal adapter requires an object internal request");
+  }
+  const operation = request.operation;
+  if (
+    typeof operation !== "string" ||
+    !GOAL_OPERATIONS.includes(operation as AgentGoalOperation)
+  ) {
+    throw new Error(
+      "Fixed goal adapter received an unsupported internal operation",
+    );
+  }
+  const typedOperation = operation as AgentGoalOperation;
+  const supplied = GOAL_OPERATIONS.filter(
+    (candidate) => request[candidate] !== undefined,
+  );
+  if (supplied.some((candidate) => candidate !== typedOperation)) {
+    throw new Error(
+      `Fixed goal adapter operation=${typedOperation} may include only its matching payload`,
+    );
+  }
+  const payload = request[typedOperation];
+  if (typedOperation === "get" && payload === undefined) {
+    return { operation: typedOperation, payload: {} };
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error(
+      `Fixed goal adapter operation=${typedOperation} requires an object payload`,
+    );
+  }
+  return { operation: typedOperation, payload: payload as Record<string, unknown> };
+}
+
+function fixedGoalRequest(
+  operation: AgentGoalOperation,
+  payload: unknown,
+): InternalGoalRequestParamsType {
+  return { request: { operation, [operation]: payload } };
+}
+
+function isObservationOnlyToolTurn(event: {
+  toolResults?: Array<{ toolName?: string; details?: unknown }>;
+}): boolean {
+  const results = event.toolResults ?? [];
+  if (results.length === 0) return false;
+  return results.every((result) => {
+    const details = result.details as { action?: unknown; operation?: unknown } | undefined;
+    if (result.toolName === "subagent") {
+      return details?.action === "status" || details?.action === "wait" || details?.action === "wait_many";
+    }
+    return result.toolName === "agent_goal" && details?.operation === "get";
+  });
+}
+
+async function resolveGoalBoundJob(
+  goal: GoalState,
+  jobId: string | undefined,
+  branch: unknown[],
+  requireTerminal: boolean,
+  requireCurrentRequirements = false,
+): Promise<{ snapshot: JobSnapshot; binding: GoalBinding }> {
+  if (!jobId) {
+    throw new Error("request jobId is required for a delegated disposition or delegated evidence record");
+  }
+  const delegation = collectBranchDelegation(branch);
+  const ownedJobIds = Array.from(delegation.startedJobIds ?? []) as string[];
+  const matches = ownedJobIds.filter((ownedId) => ownedId.startsWith(jobId));
+  if (matches.length === 0) {
+    throw new Error(
+      `request jobId ${jobId} is not owned by this branch's retained subagent start result`,
+    );
+  }
+  if (matches.length > 1) {
+    throw new Error(`request jobId prefix is ambiguous on this branch: ${jobId}`);
+  }
+  const snapshot = await getJobSnapshotReadOnly(matches[0]);
+  let binding: GoalBinding;
+  try {
+    binding = validateGoalBinding(snapshot.job.goalBinding) as GoalBinding;
+  } catch (error) {
+    throw new Error(
+      `request jobId ${snapshot.job.id} has malformed goal binding metadata: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (binding.goalId !== goal.goalId) {
+    throw new Error(
+      `request jobId ${snapshot.job.id} has no binding for current goal ${goal.goalId}`,
+    );
+  }
+  if (
+    requireCurrentRequirements &&
+    !binding.requirementIds.every((id) =>
+      goal.requirements.some((requirement) => requirement.id === id),
+    )
+  ) {
+    throw new Error(
+      `request jobId ${snapshot.job.id} has a binding that is incompatible with current goal revision ${goal.revision}`,
+    );
+  }
+  if (requireTerminal && !TERMINAL_JOB_STATES.has(snapshot.job.state)) {
+    throw new Error(
+      `request jobId ${snapshot.job.id} is ${snapshot.job.state}; record a result disposition only after its runtime job is terminal`,
+    );
+  }
+  return { snapshot, binding };
+}
+
+type StartupDependencies = {
+  findAgent: typeof findAgent;
+  hasActiveFeasibilityJob: typeof hasActiveFeasibilityJob;
+  acquireFeasibilityLease: typeof acquireFeasibilityLease;
+  acquireImplementerLeases: typeof acquireImplementerLeases;
+  prepareWorkspace: typeof prepareWorkspace;
+  startJob: typeof startJob;
+  releasePreparedWorkspaceLease: typeof releasePreparedWorkspaceLease;
+  releaseUnstartedLeases: typeof releaseUnstartedLeases;
+  releaseUnstartedLease: typeof releaseUnstartedLease;
+  findJobUsingWorkspace: typeof findJobUsingWorkspace;
+  cleanupWorkspace: typeof cleanupWorkspace;
+};
+
+/**
+ * Register the multi-agent lifecycle, fixed startup, goal, and metrics tools.
+ *
+ * @param pi Pi extension API receiving registrations and event handlers.
+ * @param startupOverrides Optional injected startup operations used only by deterministic offline fixtures.
+ * @returns Nothing; registration occurs through `pi`.
+ * @throws Startup handlers surface validation, workspace, lease, and launch errors to Pi.
+ */
+export function createMultiAgent(
+  pi: ExtensionAPI,
+  startupOverrides: Partial<StartupDependencies> = {},
+) {
+  const startup: StartupDependencies = {
+    findAgent,
+    hasActiveFeasibilityJob,
+    acquireFeasibilityLease,
+    acquireImplementerLeases,
+    prepareWorkspace,
+    startJob,
+    releasePreparedWorkspaceLease,
+    releaseUnstartedLeases,
+    releaseUnstartedLease,
+    findJobUsingWorkspace,
+    cleanupWorkspace,
+    ...startupOverrides,
+  };
   let parentMode: "strict" | "direct" = "strict";
   const explorationBudget: { marker?: string; used: number } = { used: 0 };
+  const goalReminderFallbackTurns = resolveFallbackModelTurns();
+  const goalReminders = new GoalReminderController({
+    fallbackTurns: goalReminderFallbackTurns,
+  });
+  let goalSessionManager: ExtensionContext["sessionManager"] | undefined;
+  let goalBranchGeneration = 0;
+  let goalBranchToken = "unbound";
+  let requestGoalKey: string | undefined;
+  const goalStore = new BranchGoalStore({
+    getBranch: () => goalSessionManager?.getBranch() ?? [],
+    getSessionId: () => goalSessionManager?.getSessionId?.() ?? "",
+    getBranchToken: () => goalBranchToken,
+    appendEntry: (customType: string, data: object) =>
+      pi.appendEntry(customType, data),
+  });
+
+  const bindGoalSession = (ctx: ExtensionContext, resetBranch = false) => {
+    const sessionManager = ctx.sessionManager;
+    if (!sessionManager) return goalBranchToken;
+    const changed = goalSessionManager !== sessionManager;
+    goalSessionManager = sessionManager;
+    if (resetBranch || changed || goalBranchToken === "unbound") {
+      goalBranchGeneration += 1;
+      goalBranchToken = `${sessionManager.getSessionId?.() ?? "unknown-session"}:${goalBranchGeneration}`;
+      requestGoalKey = undefined;
+    }
+    return goalBranchToken;
+  };
+  const readGoalState = (): GoalState | undefined =>
+    asGoalState(goalStore.read().state);
+  const goalKey = (state: GoalState | undefined) =>
+    state ? `${goalBranchToken}\u0000${state.goalId}\u0000${state.revision}` : undefined;
+  const scheduleGoalReminder = (
+    state: GoalState | undefined,
+    reason: string,
+    captured?: object,
+  ) => {
+    if (captured) goalStore.assertCurrent(captured);
+    if (state?.status === "active") {
+      goalReminders.schedule(goalBranchToken, state, reason);
+    }
+  };
+  const auditGoalAction = async (
+    state: GoalState | undefined,
+    captured: object,
+  ) => {
+    const branch = goalStore.assertCurrent(captured);
+    const audit = state ? await collectGoalAudit(state, branch) : undefined;
+    goalStore.assertCurrent(captured);
+    return audit;
+  };
+  const armGoalRecovery = (ctx: ExtensionContext, resetBranch: boolean, reason: string) => {
+    bindGoalSession(ctx, resetBranch);
+    const state = readGoalState();
+    goalReminders.clearExcept(goalBranchToken, state);
+    scheduleGoalReminder(state, reason);
+  };
+  const invalidateGoalBranch = (ctx: ExtensionContext) => {
+    bindGoalSession(ctx, true);
+    goalReminders.clearExcept("", undefined);
+    requestGoalKey = undefined;
+  };
+
+  pi.on("session_start", (_event, ctx) => {
+    armGoalRecovery(ctx, true, "session recovery");
+  });
+  pi.on("session_before_switch", (_event, ctx) => {
+    invalidateGoalBranch(ctx);
+  });
+  pi.on("session_before_fork", (_event, ctx) => {
+    invalidateGoalBranch(ctx);
+  });
+  pi.on("session_before_tree", (_event, ctx) => {
+    invalidateGoalBranch(ctx);
+  });
+  pi.on("session_shutdown", (_event, ctx) => {
+    invalidateGoalBranch(ctx);
+  });
+  pi.on("session_tree", (_event, ctx) => {
+    armGoalRecovery(ctx, true, "branch recovery");
+  });
+  pi.on("session_compact", (_event, ctx) => {
+    armGoalRecovery(ctx, false, "compaction recovery");
+  });
+  pi.on("session_compact_failed", (_event, ctx) => {
+    armGoalRecovery(ctx, false, "compaction recovery");
+  });
+  pi.on("context", async (event, ctx) => {
+    bindGoalSession(ctx);
+    const state = readGoalState();
+    goalReminders.clearExcept(goalBranchToken, state);
+    requestGoalKey = goalKey(state);
+    if (!state || state.status !== "active") return;
+    const delivery = goalReminders.prepare(goalBranchToken, state);
+    if (!delivery) {
+      const stripped = removeGoalReminderMessages(event.messages);
+      return stripped.length === event.messages.length
+        ? undefined
+        : { messages: stripped };
+    }
+    return {
+      messages: [
+        ...removeGoalReminderMessages(event.messages),
+        {
+          role: "custom",
+          customType: GOAL_REMINDER_CUSTOM_TYPE,
+          content: delivery.content,
+          display: false,
+          timestamp: Date.now(),
+        },
+      ],
+    };
+  });
+  pi.on("turn_end", (event, ctx) => {
+    bindGoalSession(ctx);
+    const state = readGoalState();
+    const matchingRequest =
+      requestGoalKey &&
+      requestGoalKey === goalKey(state) &&
+      state;
+    const completedModelTurn =
+      event.message.role === "assistant" &&
+      event.message.stopReason !== "error" &&
+      event.message.stopReason !== "aborted";
+    if (matchingRequest && completedModelTurn) {
+      goalReminders.completeModelTurn(goalBranchToken, state, {
+        countFallback: !isObservationOnlyToolTurn(event),
+      });
+    } else if (matchingRequest && event.message.role === "assistant") {
+      goalReminders.abandonPreparedRequest(goalBranchToken, state);
+    }
+    requestGoalKey = undefined;
+  });
 
   // A cleaned or removed job must not lock the parent, while a failed lookup
   // (which may be unrelated) must not clear a genuinely active job: the policy
@@ -625,241 +1367,642 @@ export default function multiAgent(pi: ExtensionAPI) {
     },
   });
 
+  const executeGoalAction = async (
+    params: InternalGoalRequestParamsType,
+    ctx: ExtensionContext,
+  ) => {
+    bindGoalSession(ctx);
+    const captured = goalStore.capture();
+    const { operation, payload } = goalRequestFromParams(params);
+    const result = async (state: GoalState | undefined, audit?: GoalAudit) => ({
+      content: [{ type: "text" as const, text: formatGoalAudit(state, audit) }],
+      details: { operation, state, audit },
+    });
+
+    if (operation === "get") {
+      const state = readGoalState();
+      const audit = await auditGoalAction(state, captured);
+      if (payload.finalAudit === true && state?.status === "active") {
+        scheduleGoalReminder(state, "explicit final audit", captured);
+      }
+      return result(state, audit);
+    }
+
+    if (operation === "set") {
+      const mutation = await goalStore.mutate((current, branch) => {
+        const existing = asGoalState(current);
+        if (existing?.status === "active") {
+          throw new Error(
+            `Goal ${existing.goalId} is already active; use agent_goal_revise instead of replacing it`,
+          );
+        }
+        const next = createGoal(goalDefinitionFromPayload(payload));
+        if (goalIdExistsInLineage(branch, next.goalId)) {
+          throw new Error(
+            `Goal ID ${next.goalId} already exists on this branch lineage; choose a new goal ID`,
+          );
+        }
+        return next;
+      }, captured);
+      const state = asGoalState(mutation.state)!;
+      const audit = await auditGoalAction(state, captured);
+      scheduleGoalReminder(state, "goal created", captured);
+      return result(state, audit);
+    }
+
+    if (operation === "revise") {
+      const mutation = await goalStore.mutate(
+        (current) =>
+          reviseGoal(
+            asGoalState(current),
+            {
+              expectedRevision: payload.expectedRevision,
+              ...goalDefinitionFromPayload(payload),
+            },
+          ),
+        captured,
+      );
+      const state = asGoalState(mutation.state)!;
+      const audit = await auditGoalAction(state, captured);
+      scheduleGoalReminder(state, "goal revised", captured);
+      return result(state, audit);
+    }
+
+    if (operation === "record" || operation === "reaccept") {
+      const current = readGoalState();
+      if (!current) {
+        throw new Error("No goal exists on the current branch; use agent_goal_set first");
+      }
+      const branch = goalStore.assertCurrent(captured);
+      const evidenceValue = payload.evidence;
+      const evidence = evidenceValue && typeof evidenceValue === "object" && !Array.isArray(evidenceValue)
+        ? { ...(evidenceValue as Record<string, unknown>) }
+        : evidenceValue;
+      const jobId = payload.jobId as string | undefined;
+      const disposition = payload.disposition as "accepted" | "rejected" | "superseded" | undefined;
+      const reaccept = operation === "reaccept";
+      const needsBoundJob = reaccept || Boolean(jobId || disposition);
+      const bound = needsBoundJob
+        ? await resolveGoalBoundJob(
+            current,
+            jobId,
+            branch,
+            Boolean(jobId),
+            Boolean(evidence),
+          )
+        : undefined;
+      goalStore.assertCurrent(captured);
+      const acceptedEvidence = evidence && typeof evidence === "object" && !Array.isArray(evidence)
+        ? {
+            ...(evidence as Record<string, unknown>),
+            ...(bound ? { jobId: bound.snapshot.job.id } : {}),
+          }
+        : evidence;
+      const mutation = await goalStore.mutate(
+        (latest) =>
+          recordGoal(
+            asGoalState(latest),
+            {
+              expectedRevision: payload.expectedRevision,
+              jobId: bound?.snapshot.job.id,
+              disposition: reaccept ? undefined : disposition,
+              evidence: acceptedEvidence,
+            },
+            {
+              jobBinding: bound?.binding,
+              acceptance: reaccept ? "reaccept" : "record",
+            },
+          ),
+        captured,
+      );
+      const state = asGoalState(mutation.state)!;
+      const audit = await auditGoalAction(state, captured);
+      scheduleGoalReminder(state, "acceptance record changed", captured);
+      return result(state, audit);
+    }
+
+    if (operation === "complete") {
+      const mutation = await goalStore.mutateAsync(async (latest, branch) => {
+        const current = asGoalState(latest);
+        if (!current) {
+          throw new Error("No goal exists on the current branch; use agent_goal_set first");
+        }
+        const audit = await collectGoalAudit(current, branch);
+        goalStore.assertCurrent(captured);
+        if (!audit.canComplete) {
+          throw new Error(
+            `Goal ${current.goalId} cannot complete: pending requirements=${audit.pendingRequirementIds.join(",") || "none"}; active jobs=${audit.activeJobIds.join(",") || "none"}; unadjudicated results=${audit.unadjudicatedJobIds.join(",") || "none"}; branch-foreign related jobs=${audit.foreignRelatedJobIds.join(",") || "none"}.`,
+          );
+        }
+        return completeGoal(current, payload.expectedRevision);
+      }, captured);
+      const state = asGoalState(mutation.state)!;
+      return result(state, await auditGoalAction(state, captured));
+    }
+
+    const mutation = await goalStore.mutate(
+      (current) =>
+        abandonGoal(
+          asGoalState(current),
+          payload.expectedRevision,
+          payload.reason,
+        ),
+      captured,
+    );
+    const state = asGoalState(mutation.state)!;
+    return result(state, await auditGoalAction(state, captured));
+  };
+
+  const goalToolPresentation: Record<
+    AgentGoalOperation,
+    {
+      label: string;
+      description: string;
+      promptSnippet: string;
+      promptGuidelines: string[];
+    }
+  > = {
+    get: {
+      label: "Read Agent Goal",
+      description:
+        "Read the explicit branch-local goal and related-job audit without changing accepted evidence.",
+      promptSnippet: "Read the explicit branch-local goal and optional final audit",
+      promptGuidelines: [
+        "Use agent_goal with {} for an ordinary read. Set only finalAudit=true when preparing an explicit completion audit.",
+        "This read-only query never launches a child or accepts evidence.",
+      ],
+    },
+    set: {
+      label: "Set Agent Goal",
+      description:
+        "Create one explicit branch-local goal with a complete root definition.",
+      promptSnippet: "Create an explicit branch-local goal",
+      promptGuidelines: [
+        "Use agent_goal_set with the root objective, constraints, and requirements for a new goal.",
+        "A goal operation never launches or manages a child job; subagent remains the lifecycle tool.",
+      ],
+    },
+    revise: {
+      label: "Revise Agent Goal",
+      description:
+        "Replace the active goal definition at its expected current revision.",
+      promptSnippet: "Revise an explicit branch-local goal",
+      promptGuidelines: [
+        "Use agent_goal_revise with expectedRevision and a complete replacement definition.",
+        "Revising preserves historical evidence but clears current acceptance.",
+      ],
+    },
+    record: {
+      label: "Record Agent Goal Evidence",
+      description:
+        "Record direct evidence or a current-revision terminal delegated result.",
+      promptSnippet: "Record explicit accepted goal evidence",
+      promptGuidelines: [
+        "Use agent_goal_record for direct evidence or a current-revision terminal delegated result.",
+        "A completed runtime job is not accepted evidence until this explicit parent action.",
+      ],
+    },
+    reaccept: {
+      label: "Reaccept Agent Goal Evidence",
+      description:
+        "Explicitly accept one reviewed older branch-owned terminal result.",
+      promptSnippet: "Reaccept a reviewed older delegated goal result",
+      promptGuidelines: [
+        "Use agent_goal_reaccept only after reviewing an older branch-owned terminal delegated result against the current revision.",
+        "The adapter reads provenance from the trusted job binding; do not invent a revision number.",
+      ],
+    },
+    complete: {
+      label: "Complete Agent Goal",
+      description:
+        "Complete the active goal only after the current audit passes.",
+      promptSnippet: "Complete an audited branch-local goal",
+      promptGuidelines: [
+        "Before agent_goal_complete, query agent_goal with finalAudit=true and explicitly record accepted evidence.",
+        "Completion requires every current requirement, related job, and terminal result to pass the audit.",
+      ],
+    },
+    abandon: {
+      label: "Abandon Agent Goal",
+      description:
+        "Abandon the active goal at its expected current revision without changing independent jobs.",
+      promptSnippet: "Abandon an explicit branch-local goal",
+      promptGuidelines: [
+        "Use agent_goal_abandon with expectedRevision and a reason when the approved goal is no longer active.",
+      ],
+    },
+  };
+
+  const registerFixedGoalTool = (
+    name: string,
+    operation: AgentGoalOperation,
+  ) => {
+    const presentation = goalToolPresentation[operation];
+    pi.registerTool({
+      name,
+      label: presentation.label,
+      description: presentation.description,
+      promptSnippet: presentation.promptSnippet,
+      executionMode: "sequential",
+      annotations: {
+        readOnlyHint: operation === "get",
+        destructiveHint: false,
+        idempotentHint: operation === "get",
+        openWorldHint: false,
+      },
+      promptGuidelines: presentation.promptGuidelines,
+      parameters: AgentGoalOperationSchemas[operation],
+      prepareArguments(args) {
+        return prepareAgentGoalArguments(operation, args) as Record<string, unknown>;
+      },
+      async execute(_toolCallId, rawParams, _signal, _onUpdate, ctx) {
+        return executeGoalAction(fixedGoalRequest(operation, rawParams), ctx);
+      },
+      renderCall(_args, theme) {
+        return new Text(
+          `${theme.fg("toolTitle", theme.bold(name))} ${theme.fg("accent", operation)}`,
+          0,
+          0,
+        );
+      },
+      renderResult(result) {
+        const content = result.content.find((item) => item.type === "text");
+        return new Text(content?.type === "text" ? content.text : "(no output)", 0, 0);
+      },
+    });
+  };
+
+  const executeStartup = async (
+    shape: StartupShape,
+    rawParams: StartupParams,
+    signal: AbortSignal | undefined,
+    onUpdate: any,
+    ctx: ExtensionContext,
+  ) => {
+    bindGoalSession(ctx);
+    const manyInput = rawParams as { tasks?: unknown };
+    if (shape.many && !Array.isArray(manyInput.tasks)) {
+      throw new Error("This startup tool requires a tasks array");
+    }
+    const taskInputs = shape.many
+      ? manyInput.tasks as StartupTaskParams[]
+      : [rawParams as StartupTaskParams];
+    if (taskInputs.length < 1 || taskInputs.length > MAX_PARALLEL) {
+      throw new Error(
+        `Parallel startup supports one or two tasks (maximum ${MAX_PARALLEL})`,
+      );
+    }
+    const tasks = taskInputs.map((input) => normalizeTask(input));
+    for (const task of tasks) {
+      if (!shape.bound && task.goalBinding !== undefined) {
+        throw new Error("Ordinary startup tools do not accept goalBinding");
+      }
+      if (shape.bound && task.goalBinding === undefined) {
+        throw new Error("Bound startup tools require goalBinding for every task");
+      }
+    }
+    if (
+      shape.many &&
+      tasks.some((task) => requiresSingleDispatch(task.agent))
+    ) {
+      throw new Error(
+        "Feasibility and implementer roles require single-task startup",
+      );
+    }
+    for (const task of tasks) {
+      if (task.agent === "implementer") {
+        assertImplementerTaskSafe(task.task);
+      }
+    }
+    if (
+      tasks.some((task) => task.agent === "feasibility") &&
+      (await startup.hasActiveFeasibilityJob())
+    ) {
+      throw new Error("A feasibility experiment is already running");
+    }
+
+    // Bound requests prove their active goal and frozen requirement scope before
+    // any workspace confirmation, lease acquisition, or job creation. Ordinary
+    // requests deliberately never read branch goal state.
+    if (shape.bound) {
+      for (const task of tasks) {
+        const goal = readGoalState();
+        if (!goal) {
+          throw new Error(
+            "goalBinding requires an active branch goal; use agent_goal_set first",
+          );
+        }
+        bindGoalDispatch(goal, task.goalBinding!);
+      }
+    }
+
+    const launchItems: Array<{
+      task: StartTask;
+      config: AgentConfig;
+      model: string;
+    }> = [];
+    for (const task of tasks) {
+      const config = startup.findAgent(task.agent);
+      if (!config) {
+        throw new Error(
+          `Agent definition not found for ${task.agent} in ~/.pi/agent/agents`,
+        );
+      }
+      const model = resolveModel(task, config.model, ctx.model);
+      await confirmWorktree(task, ctx.cwd, ctx.hasUI, (title, message) =>
+        ctx.ui.confirm(title, message),
+      );
+      await confirmProjectExecution(
+        task,
+        ctx.cwd,
+        model,
+        ctx.hasUI,
+        (title, message) => ctx.ui.confirm(title, message),
+      );
+      launchItems.push({ task, config, model });
+    }
+
+    const jobs: JobSnapshot[] = [];
+    const failures: string[] = [];
+    const notes: string[] = [];
+    for (const item of launchItems) {
+      const jobId = createJobId();
+      const { goalBinding: goalBindingInput, ...taskWithoutGoalBinding } = item.task;
+      let dispatchedTask: DelegatedTask = taskWithoutGoalBinding;
+      if (shape.bound) {
+        const goal = readGoalState();
+        if (!goal) {
+          throw new Error(
+            "goalBinding requires an active branch goal; the active branch changed before dispatch",
+          );
+        }
+        dispatchedTask = {
+          ...taskWithoutGoalBinding,
+          goalBinding: bindGoalDispatch(goal, goalBindingInput),
+        };
+      }
+      let workspace: PreparedWorkspace | undefined;
+      let feasibilityLease: LeaseHandle | undefined;
+      let implementerLeases: LeaseHandle[] | undefined;
+      let startInvoked = false;
+      try {
+        if (item.task.agent === "feasibility") {
+          feasibilityLease = await startup.acquireFeasibilityLease(jobId, signal);
+        }
+        workspace = await startup.prepareWorkspace(
+          item.task.workspace,
+          ctx.cwd,
+          item.task.task,
+          signal,
+          jobId,
+        );
+        if (item.task.agent === "implementer") {
+          if (!workspace.writableRoot) {
+            throw new Error(
+              "Implementer project workspace has no writable root",
+            );
+          }
+          implementerLeases = await startup.acquireImplementerLeases(
+            workspace.writableRoot,
+            jobId,
+            signal,
+          );
+        }
+
+        startInvoked = true;
+        const snapshot = await startup.startJob({
+          id: jobId,
+          ...item,
+          task: dispatchedTask,
+          workspace,
+          feasibilityLease,
+          implementerLeases,
+          guardPath: GUARD_PATH,
+        });
+        jobs.push(snapshot);
+        if (dispatchedTask.goalBinding) {
+          try {
+            const attachment = await goalStore.mutate((current) =>
+              attachGoalJob(
+                asGoalState(current),
+                snapshot.job.id,
+                dispatchedTask.goalBinding!,
+              ),
+            );
+            const goal = asGoalState(attachment.state);
+            if (goal?.goalId === dispatchedTask.goalBinding.goalId) {
+              scheduleGoalReminder(goal, "delegated dispatch");
+            }
+          } catch (error) {
+            notes.push(
+              `Job ${snapshot.job.id} started with frozen goal metadata, but branch-local dispatch observation was not persisted: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+        if (snapshot.job.state === "failed") {
+          failures.push(
+            `${item.task.agent} (${jobId}): ${snapshot.job.errorMessage ?? "startup failed"}`,
+          );
+        }
+        onUpdate?.({
+          content: [
+            { type: "text", text: `Created ${snapshotLine(snapshot)}` },
+          ],
+          details: details("start", [...jobs], {
+            failures: [...failures],
+            notes: [...notes],
+          }),
+        });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        failures.push(`${item.task.agent} (${jobId}): ${reason}`);
+        if (!startInvoked) {
+          for (const release of [
+            () => startup.releasePreparedWorkspaceLease(workspace),
+            () => startup.releaseUnstartedLeases(implementerLeases),
+            () => startup.releaseUnstartedLease(feasibilityLease),
+          ]) {
+            try {
+              await release();
+            } catch (releaseError) {
+              failures.push(
+                `${item.task.agent}: lease release failed: ${releaseError instanceof Error ? releaseError.message : String(releaseError)}`,
+              );
+            }
+          }
+        }
+        if (workspace?.record) {
+          const owner = await startup.findJobUsingWorkspace(workspace.record.id);
+          if (!owner) {
+            try {
+              await startup.cleanupWorkspace(workspace.record.id, {
+                canRecoverLease: async () => !startInvoked,
+              });
+            } catch (cleanupError) {
+              const cleanupReason = cleanupError instanceof Error
+                ? cleanupError.message
+                : String(cleanupError);
+              failures.push(
+                `${item.task.agent}: failed to clean unowned workspace: ${cleanupReason}`,
+              );
+            }
+          }
+        }
+      }
+    }
+    if (jobs.length === 0) {
+      throw new Error(`No subagent jobs were started: ${failures.join("; ")}`);
+    }
+    const text = [
+      "Created persistent subagent job(s):",
+      ...jobs.map((snapshot) => snapshotLine(snapshot)),
+      ...(failures.length
+        ? ["", "Startup failures:", ...failures.map((failure) => `- ${failure}`)]
+        : []),
+      ...(notes.length
+        ? ["", "Goal association notes:", ...notes.map((note) => `- ${note}`)]
+        : []),
+      "",
+      "Observe with subagent action=wait (role defaults: scout 600s, reviewer/feasibility 1200s, implementer 1800s), status, or result.",
+    ].join("\n");
+    return {
+      content: [{ type: "text" as const, text }],
+      details: details("start", jobs, { failures, notes }),
+    };
+  };
+
+  const registerStartupTool = (options: {
+    name: string;
+    label: string;
+    description: string;
+    parameters: unknown;
+    shape: StartupShape;
+  }) => {
+    pi.registerTool({
+      name: options.name,
+      label: options.label,
+      description: options.description,
+      promptSnippet: "Start a persistent background subagent with a fixed request shape",
+      executionMode: "sequential",
+      promptGuidelines: [
+        "Use subagent_start for one ordinary task without a branch goal, subagent_start_many for one or two ordinary read-only tasks, subagent_start_bound for one required goal-bound task, and subagent_start_many_bound for one or two required goal-bound read-only tasks.",
+        "Every startup task requires an explicit model and one-line summary. Omit thinking to keep the selected model default.",
+        "Only bound startup tools accept goalBinding. Never infer a binding or put top-level single-task fields on a many-task tool.",
+        "Do not ask a subagent to invoke another agent.",
+      ],
+      parameters: options.parameters as any,
+      prepareArguments(args) {
+        return prepareStartupArguments(args, options.shape.many);
+      },
+      async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
+        return executeStartup(
+          options.shape,
+          rawParams as StartupParams,
+          signal,
+          onUpdate,
+          ctx,
+        );
+      },
+      renderCall(args, theme) {
+        const tasks = options.shape.many ? args.tasks ?? [] : [args];
+        const mode = options.shape.bound ? "bound" : "ordinary";
+        let text = `${theme.fg("toolTitle", theme.bold(options.name))} ${theme.fg("accent", mode)}`;
+        if (options.shape.many) text += ` parallel (${tasks.length})`;
+        for (const task of tasks) {
+          const workspace = task.workspace ??
+            (task.agent === "implementer" ? "project" : "research");
+          text += `\n  ${theme.fg("accent", task.agent ?? "?")} [${workspace}]${task.summary ? ` ${theme.fg("dim", `"${task.summary}"`)}` : ""}`;
+        }
+        return new Text(text, 0, 0);
+      },
+      renderResult(result) {
+        const info = result.details as SubagentDetails | undefined;
+        const content = result.content[0];
+        if (!info?.jobs.length) {
+          return new Text(
+            content?.type === "text" ? content.text : "(no output)",
+            0,
+            0,
+          );
+        }
+        return new Text(info.jobs.map(snapshotLine).join("\n"), 0, 0);
+      },
+    });
+  };
+
+  registerStartupTool({
+    name: START_TOOL_NAMES[0],
+    label: "Start Subagent",
+    description:
+      "Start one ordinary persistent subagent. This request has no goal binding and does not inspect branch goal state.",
+    parameters: SubagentStartParams,
+    shape: { many: false, bound: false },
+  });
+  registerStartupTool({
+    name: START_TOOL_NAMES[1],
+    label: "Start Many Subagents",
+    description:
+      "Start one or two ordinary parallel read-only scout or reviewer subagents. This request has no goal binding.",
+    parameters: SubagentStartManyParams,
+    shape: { many: true, bound: false },
+  });
+  registerStartupTool({
+    name: START_TOOL_NAMES[2],
+    label: "Start Bound Subagent",
+    description:
+      "Start one persistent subagent with a required validated frozen binding to the active branch goal.",
+    parameters: SubagentStartBoundParams,
+    shape: { many: false, bound: true },
+  });
+  registerStartupTool({
+    name: START_TOOL_NAMES[3],
+    label: "Start Many Bound Subagents",
+    description:
+      "Start one or two parallel read-only scout or reviewer subagents, each with a required validated frozen binding to the active branch goal.",
+    parameters: SubagentStartManyBoundParams,
+    shape: { many: true, bound: true },
+  });
+
   pi.registerTool({
     name: "subagent",
     label: "Subagent",
     description: [
-      "Manage persistent background scout, feasibility, reviewer, or implementer jobs.",
-      "Use action=start to launch and receive a job ID immediately.",
+      "Observe and control retained persistent scout, feasibility, reviewer, or implementer jobs.",
+      "Use the dedicated subagent_start, subagent_start_many, subagent_start_bound, or subagent_start_many_bound tool to launch a job.",
       "Use status, wait, wait_many, result, abort, list, authorize, or stats to inspect and control retained jobs.",
       "wait uses role-aware observation windows, returns early for completion, authorization, inactivity, or deadline, and never terminates a child.",
       "Default list shows every active job and the five newest finished jobs; history and filters use pages of 20 (limit and offset supported).",
     ].join(" "),
     promptSnippet:
-      "Start and control persistent background subagents with status, wait, wait_many, result, stats, abort, list, and parent-mediated authorization",
+      "Observe and control persistent background subagents",
+    executionMode: "sequential",
     promptGuidelines: [
-      "Use subagent action=start for non-trivial repository work: prefer a subagent for broad exploration, independent verification, and approved implementation. Keep simple commands, single-file lookups, and genuinely narrow tasks direct.",
-      "Do not duplicate broad exploration already delegated to a subagent; use action=wait, action=wait_many, or action=result to consume its evidence, and keep parent read/bash for narrow checks, adjudication, and final verification.",
-      "On action=start always provide summary: a one-line title (<= 160 chars) for the delegated work; the user sees it in the UI to understand what the subagent is for.",
+      "Use a dedicated startup tool for non-trivial repository work: subagent_start for ordinary single work, subagent_start_many for ordinary read-only parallel work, subagent_start_bound for one goal-bound task, or subagent_start_many_bound for goal-bound read-only parallel work. Keep simple commands, single-file lookups, and genuinely narrow tasks direct.",
+      "Do not duplicate broad exploration already delegated to a subagent; use subagent action=wait, action=wait_many, or action=result to consume its evidence, and keep parent read/bash for narrow checks, adjudication, and final verification.",
+      "Every startup task requires an explicit model and a one-line summary. Omit thinking to preserve the selected model default.",
       "Use the implementer agent only for an implementation plan the user approved; include the complete plan, constraints, acceptance criteria, and verification commands in its task.",
-      "After starting a reviewer or implementer, do not edit project files in the same user turn. Adjudicate reviewer findings and send only accepted Finding IDs to a remediation implementer; /agent-mode direct is an intentional user override.",
+      "After a reviewer or implementer startup result, do not edit project files in the same user turn. Adjudicate reviewer findings and send only accepted Finding IDs to a remediation implementer; /agent-mode direct is an intentional user override.",
       "When wait or status reports a pending approval, use subagent action=authorize for that job; the tool itself asks the user and records a one-shot decision.",
-      "After subagent action=start, retain the returned job ID. wait and stall thresholds use role floors (scout 600s, reviewer/feasibility 1200s, implementer 1800s; mixed jobs use the longest). waitSeconds is raised to the floor even when 0 is passed, so prefer one wait over repeated status calls; stallSeconds: 0 disables early stalled observation return.",
+      "After a dedicated startup tool returns, retain the returned job ID. wait and stall thresholds use role floors (scout 600s, reviewer/feasibility 1200s, implementer 1800s; mixed jobs use the longest). waitSeconds is raised to the floor even when 0 is passed, so prefer one wait over repeated status calls; stallSeconds: 0 disables early stalled observation return.",
       "Use action=wait_many with one or two retained job IDs when either job needing authorization or becoming inactive should wake the parent. Use action=result with view=full only when the compact output summary is insufficient.",
       "Use action=stats to inspect unique child usage from this active parent branch. It is separate from footer accounting.",
       "Use subagent action=abort only after inspecting the job and deciding it should be stopped; cancelling a wait does not stop the child.",
-      "For action=start, always provide an explicit model in subagent.model or every subagent.tasks[].model; it may be the same as the parent session model.",
-      "When the user specifies a model for delegated work, pass that exact model in subagent.model or subagent.tasks[].model.",
+      "Use subagent action=list with role to filter retained jobs by delegated role.",
       "Do not ask a subagent to invoke another agent.",
     ],
     parameters: SubagentParams,
-    prepareArguments(args) {
-      const input =
-        args && typeof args === "object"
-          ? (args as SubagentParamsType)
-          : ({} as SubagentParamsType);
-      if (!input.action && (input.agent || input.task || input.tasks?.length)) {
-        return { ...input, action: "start" as const };
-      }
-      return input;
-    },
+    prepareArguments: prepareSubagentArguments,
 
     async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
       const params = rawParams as SubagentParamsType;
-      const action = params.action ?? "start";
-
-      if (action === "start") {
-        const hasSingle = Boolean(params.agent && params.task);
-        const hasParallel = Boolean(params.tasks && params.tasks.length > 0);
-        if (Number(hasSingle) + Number(hasParallel) !== 1) {
-          throw new Error(
-            "action=start requires exactly one mode: agent + task, or a tasks array",
-          );
-        }
-        const tasks = hasSingle
-          ? [
-              normalizeTask({
-                agent: params.agent!,
-                task: params.task!,
-                summary: params.summary,
-                model: params.model,
-                workspace: params.workspace,
-              }),
-            ]
-          : params.tasks!.map((item) => normalizeTask(item));
-        if (tasks.length > MAX_PARALLEL) {
-          throw new Error(
-            `Parallel mode supports at most ${MAX_PARALLEL} tasks`,
-          );
-        }
-        if (
-          hasParallel &&
-          tasks.some((task) => requiresSingleDispatch(task.agent))
-        ) {
-          throw new Error(
-            "Feasibility and implementer roles require single agent + task dispatch",
-          );
-        }
-        for (const task of tasks) {
-          if (task.agent === "implementer") {
-            assertImplementerTaskSafe(task.task);
-          }
-        }
-        if (
-          tasks.some((task) => task.agent === "feasibility") &&
-          (await hasActiveFeasibilityJob())
-        ) {
-          throw new Error("A feasibility experiment is already running");
-        }
-
-        const launchItems: Array<{
-          task: DelegatedTask;
-          config: AgentConfig;
-          model: string;
-        }> = [];
-        for (const task of tasks) {
-          const config = findAgent(task.agent);
-          if (!config) {
-            throw new Error(
-              `Agent definition not found for ${task.agent} in ~/.pi/agent/agents`,
-            );
-          }
-          const model = resolveModel(task, config.model, ctx.model);
-          await confirmWorktree(task, ctx.cwd, ctx.hasUI, (title, message) =>
-            ctx.ui.confirm(title, message),
-          );
-          await confirmProjectExecution(
-            task,
-            ctx.cwd,
-            model,
-            ctx.hasUI,
-            (title, message) => ctx.ui.confirm(title, message),
-          );
-          launchItems.push({ task, config, model });
-        }
-
-        const jobs: JobSnapshot[] = [];
-        const failures: string[] = [];
-        for (const item of launchItems) {
-          const jobId = createJobId();
-          let workspace: PreparedWorkspace | undefined;
-          let feasibilityLease: LeaseHandle | undefined;
-          let implementerLeases: LeaseHandle[] | undefined;
-          let startInvoked = false;
-          try {
-            if (item.task.agent === "feasibility") {
-              feasibilityLease = await acquireFeasibilityLease(jobId, signal);
-            }
-            workspace = await prepareWorkspace(
-              item.task.workspace,
-              ctx.cwd,
-              item.task.task,
-              signal,
-              jobId,
-            );
-            if (item.task.agent === "implementer") {
-              if (!workspace.writableRoot) {
-                throw new Error(
-                  "Implementer project workspace has no writable root",
-                );
-              }
-              implementerLeases = await acquireImplementerLeases(
-                workspace.writableRoot,
-                jobId,
-                signal,
-              );
-            }
-            startInvoked = true;
-            const snapshot = await startJob({
-              id: jobId,
-              ...item,
-              workspace,
-              feasibilityLease,
-              implementerLeases,
-              guardPath: GUARD_PATH,
-            });
-            jobs.push(snapshot);
-            if (snapshot.job.state === "failed") {
-              failures.push(
-                `${item.task.agent} (${jobId}): ${snapshot.job.errorMessage ?? "startup failed"}`,
-              );
-            }
-            onUpdate?.({
-              content: [
-                { type: "text", text: `Created ${snapshotLine(snapshot)}` },
-              ],
-              details: details("start", [...jobs], {
-                failures: [...failures],
-              }),
-            });
-          } catch (error) {
-            const reason =
-              error instanceof Error ? error.message : String(error);
-            failures.push(`${item.task.agent} (${jobId}): ${reason}`);
-            if (!startInvoked) {
-              for (const release of [
-                () => releasePreparedWorkspaceLease(workspace),
-                () => releaseUnstartedLeases(implementerLeases),
-                () => releaseUnstartedLease(feasibilityLease),
-              ]) {
-                try {
-                  await release();
-                } catch (releaseError) {
-                  failures.push(
-                    `${item.task.agent}: lease release failed: ${releaseError instanceof Error ? releaseError.message : String(releaseError)}`,
-                  );
-                }
-              }
-            }
-            if (workspace?.record) {
-              const owner = await findJobUsingWorkspace(workspace.record.id);
-              if (!owner) {
-                try {
-                  await cleanupWorkspace(workspace.record.id, {
-                    canRecoverLease: async () => !startInvoked,
-                  });
-                } catch (cleanupError) {
-                  const cleanupReason =
-                    cleanupError instanceof Error
-                      ? cleanupError.message
-                      : String(cleanupError);
-                  failures.push(
-                    `${item.task.agent}: failed to clean unowned workspace: ${cleanupReason}`,
-                  );
-                }
-              }
-            }
-          }
-        }
-        if (jobs.length === 0) {
-          throw new Error(
-            `No subagent jobs were started: ${failures.join("; ")}`,
-          );
-        }
-        const text = [
-          "Created persistent subagent job(s):",
-          ...jobs.map((snapshot) => snapshotLine(snapshot)),
-          ...(failures.length
-            ? [
-                "",
-                "Startup failures:",
-                ...failures.map((failure) => `- ${failure}`),
-              ]
-            : []),
-          "",
-          `Observe with action=wait (role defaults: scout 600s, reviewer/feasibility 1200s, implementer 1800s), status, or result.`,
-        ].join("\n");
-        return {
-          content: [{ type: "text", text }],
-          details: details("start", jobs, { failures }),
-        };
-      }
+      const action = params.action;
+      bindGoalSession(ctx);
 
       if (action === "list") {
         const jobs = await listJobSnapshots({
           history: params.history,
           state: params.state,
-          agent: params.agent,
+          agent: params.role,
           session: params.session,
           limit: params.limit,
           offset: params.offset,
@@ -867,7 +2010,7 @@ export default function multiAgent(pi: ExtensionAPI) {
         const text = jobs.length
           ? [
               jobs.map(snapshotLine).join("\n"),
-              ...(params.history || params.state || params.agent || params.session
+              ...(params.history || params.state || params.role || params.session
                 ? [`Page offset ${params.offset ?? 0}; next page: offset=${(params.offset ?? 0) + jobs.length}`]
                 : []),
             ].join("\n")
@@ -1008,7 +2151,24 @@ export default function multiAgent(pi: ExtensionAPI) {
           "(no assistant output yet)";
         const boundedOutput = truncateOutput(output);
         const view = params.view ?? "summary";
-        const text = formatResultContent(result, boundedOutput, view);
+        let text = formatResultContent(result, boundedOutput, view);
+        const currentGoal = readGoalState();
+        const isRelatedGoalResult = Boolean(
+          currentGoal &&
+            (result.job.goalBinding?.goalId === currentGoal.goalId ||
+              currentGoal.relatedJobs.some((job) => job.jobId === result.job.id)),
+        );
+        if (currentGoal && isRelatedGoalResult) {
+          scheduleGoalReminder(currentGoal, "related result retrieved");
+          text += [
+            "",
+            "Goal relationship:",
+            `current goal revision: ${currentGoal.revision}`,
+            `dispatched goal revision: ${result.job.goalBinding?.goalRevision ?? "unknown"}`,
+            `remaining requirement IDs: ${pendingRequirementIds(currentGoal).join(", ") || "none"}`,
+            "Runtime completion is not accepted evidence; record explicit parent evidence or a disposition after review.",
+          ].join("\n");
+        }
         const {
           activities: _activities,
           nextCursor: _nextCursor,
@@ -1125,26 +2285,13 @@ export default function multiAgent(pi: ExtensionAPI) {
     },
 
     renderCall(args, theme) {
-      const action =
-        args.action ?? (args.agent || args.tasks?.length ? "start" : "unknown");
+      const action = args.action ?? "unknown";
       let text = `${theme.fg("toolTitle", theme.bold("subagent"))} ${theme.fg("accent", action)}`;
       if (args.jobId) text += ` ${theme.fg("muted", args.jobId)}`;
       if (args.jobIds?.length) {
         text += ` ${theme.fg("muted", args.jobIds.join(","))}`;
       }
-      if (action === "start" && args.agent) {
-        const workspace =
-          args.workspace ??
-          (args.agent === "implementer" ? "project" : "research");
-        text += ` ${theme.fg("accent", args.agent)} [${workspace}]`;
-        if (args.summary) text += ` ${theme.fg("dim", `"${args.summary}"`)}`;
-      }
-      if (action === "start" && args.tasks?.length) {
-        text += ` parallel (${args.tasks.length})`;
-        for (const item of args.tasks) {
-          text += `\n  ${theme.fg("accent", item.agent ?? "?")}${item.summary ? ` ${theme.fg("dim", `"${item.summary}"`)}` : ""}`;
-        }
-      }
+      if (args.role) text += ` ${theme.fg("accent", args.role)}`;
       return new Text(text, 0, 0);
     },
 
@@ -1200,6 +2347,52 @@ export default function multiAgent(pi: ExtensionAPI) {
     },
   });
 
+  for (const name of GOAL_TOOL_NAMES) {
+    const operation = goalToolOperation(name);
+    if (!operation || !GOAL_OPERATIONS.includes(operation as AgentGoalOperation)) {
+      throw new Error(`Invalid fixed goal tool contract: ${name}`);
+    }
+    registerFixedGoalTool(name, operation as AgentGoalOperation);
+  }
+
+  pi.registerTool({
+    name: "subagent_metrics",
+    label: "Subagent Metrics",
+    description:
+      "Read bounded, sanitized metrics from retained subagent jobs. It cannot launch, manage, execute, write, or access arbitrary paths.",
+    promptSnippet:
+      "Inspect bounded sanitized metrics for retained subagent jobs",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    parameters: MetricsParams,
+    async execute(_toolCallId, rawParams) {
+      const report = await collectSubagentMetrics(
+        rawParams as MetricsParamsType,
+        {
+          storeRoot: path.join(getAgentDir(), "subagent-sessions"),
+          now: Date.now(),
+        },
+      );
+      return {
+        content: [{ type: "text", text: formatSubagentMetrics(report) }],
+        details: report,
+      };
+    },
+    renderCall(args, theme) {
+      const count = args.limit ?? METRICS_DEFAULT_LIMIT;
+      const suffix = args.jobId ? ` ${args.jobId}` : "";
+      return new Text(
+        `${theme.fg("toolTitle", theme.bold("subagent_metrics"))} ${theme.fg("accent", `newest ${count}`)}${theme.fg("muted", suffix)}`,
+        0,
+        0,
+      );
+    },
+  });
+
   pi.registerCommand("agent-jobs", {
     description:
       "List, inspect, authorize, abort, or clean retained subagent jobs",
@@ -1227,7 +2420,7 @@ export default function multiAgent(pi: ExtensionAPI) {
           }
           if (key === "state" && ["queued", "running", "aborting", "completed", "failed", "aborted", "orphaned"].includes(value)) {
             options.state = value as JobState;
-          } else if (key === "agent" && AGENT_NAMES.some((name) => name === value)) {
+          } else if ((key === "role" || key === "agent") && AGENT_NAMES.some((name) => name === value)) {
             options.agent = value as AgentName;
           } else if (key === "session") {
             options.session = value;
@@ -1368,4 +2561,14 @@ export default function multiAgent(pi: ExtensionAPI) {
       );
     },
   });
+}
+
+/**
+ * Register the standard multi-agent extension through Pi's default extension entry point.
+ *
+ * @param pi Pi extension API receiving registrations and event handlers.
+ * @returns Nothing; registration occurs through `pi`.
+ */
+export default function multiAgent(pi: ExtensionAPI) {
+  return createMultiAgent(pi);
 }

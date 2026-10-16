@@ -63,16 +63,17 @@ import * as path from "node:path";
 import multiAgent from ${JSON.stringify(indexPath)};
 const jobRoot = ${JSON.stringify(jobRoot)};
 const activeId = ${JSON.stringify(activeId)};
-let tool;
+const tools = new Map();
 let command;
-multiAgent({ on() {}, registerTool(value) { tool = value; },
+multiAgent({ on() {}, registerTool(value) { tools.set(value.name, value); },
   registerCommand(name, value) { if (name === "agent-jobs") command = value; } });
+const tool = tools.get("subagent");
 const notices = [];
 const ctx = { hasUI: true, ui: { notify(text) { notices.push(text); } } };
 const invoke = async (params) => (await tool.execute("list", { action: "list", ...params }, undefined, undefined, ctx)).details.jobs.map((s) => s.job.id);
 const defaults = await invoke({});
 const history = await invoke({ history: true });
-const filtered = await invoke({ history: true, agent: "reviewer", state: "completed", limit: 2, offset: 1 });
+const filtered = await invoke({ history: true, role: "reviewer", state: "completed", limit: 2, offset: 1 });
 const session = await invoke({ session: path.join(jobRoot, activeId, "sessions") });
 await command.handler("list", ctx);
 await command.handler("list history state=completed limit=2 offset=1", ctx);

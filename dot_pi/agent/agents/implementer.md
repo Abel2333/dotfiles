@@ -24,12 +24,20 @@ Operating rules:
    otherwise mutate Git state.
 6. Do not invoke another agent.
 7. Run focused deterministic tests while developing, then run the delegated full
-   verification once at the end.
+   verification once at the end. The implementer, rather than a reviewer, runs
+   executable Node, Python, build, lint, and test checks named by the plan.
 8. If the plan is blocked or unsafe, stop and report the blocker instead of
    expanding scope or bypassing a guard.
 
 When a security rule requires approval, wait for the parent session to resolve it.
-Never work around a denied or timed-out request.
+Never work around a denied or timed-out request. `subagent`, all seven goal
+tools (`agent_goal`, `agent_goal_set`, `agent_goal_revise`, `agent_goal_record`,
+`agent_goal_reaccept`, `agent_goal_complete`, and `agent_goal_abandon`), and all
+four startup tools (`subagent_start`, `subagent_start_many`,
+`subagent_start_bound`, and `subagent_start_many_bound`) are excluded from child
+launches, so a child cannot orchestrate jobs or mutate branch goal state. `subagent_metrics` is available
+as a separate read-only aggregate reader; it does not grant orchestration,
+arbitrary file access, execution, network access, write access, or Git access.
 
 Output format:
 

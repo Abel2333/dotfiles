@@ -71,8 +71,7 @@ function sourceRootCandidates() {
 // The same test runs from the chezmoi source tree and from its applied target
 // under ~/.pi/agent, so the source root is discovered instead of derived from
 // the test location.
-function resolveSourceRoot() {
-  const candidates = sourceRootCandidates();
+function resolveSourceRoot(candidates = sourceRootCandidates()) {
   const root = candidates.find(isSourceRoot);
   assert.ok(
     root,
@@ -203,10 +202,13 @@ function flatten(text) {
   return text.replace(/\s+/gu, " ");
 }
 
+const MANAGED_AGENT_NAMES = ["scout", "feasibility", "reviewer", "implementer"];
+const INACTIVE_EXTENSION_DIRECTORIES = new Set(["delivery", "test"]);
+
 function collectNonTestSources(dir, files = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) {
-      if (entry.name !== "test") {
+      if (!INACTIVE_EXTENSION_DIRECTORIES.has(entry.name)) {
         collectNonTestSources(path.join(dir, entry.name), files);
       }
     } else if (/\.(?:mjs|ts)$/u.test(entry.name)) {
@@ -216,19 +218,23 @@ function collectNonTestSources(dir, files = []) {
   return files;
 }
 
-test("generic workflow resources keep model routing provider-agnostic", () => {
-  const sourceRoot = resolveSourceRoot();
-  const files = [
-    path.join(AGENT_ROOT, "AGENTS.md"),
-    path.join(SKILLS_PATH, "delegated-delivery", "SKILL.md"),
-    ...["scout", "feasibility", "reviewer", "implementer"].map((agent) =>
-      path.join(AGENTS_PATH, `${agent}.md`),
+function genericWorkflowResourcePaths({
+  agentRoot = AGENT_ROOT,
+  skillsPath = SKILLS_PATH,
+  agentsPath = AGENTS_PATH,
+  extensionRoot = EXTENSION_ROOT,
+} = {}) {
+  return [
+    path.join(agentRoot, "AGENTS.md"),
+    path.join(skillsPath, "delegated-delivery", "SKILL.md"),
+    ...MANAGED_AGENT_NAMES.map((agent) =>
+      path.join(agentsPath, `${agent}.md`),
     ),
-    ...collectNonTestSources(EXTENSION_ROOT),
-    path.join(sourceRoot, "plans", "plan-workflow-resources.md"),
-    path.join(sourceRoot, "plans", "plan-multi-agent-runtime.md"),
+    ...collectNonTestSources(extensionRoot),
   ];
-  assert.ok(files.includes(ROUTING_MODULE_PATH));
+}
+
+function assertProviderAgnosticResources(files) {
   for (const filePath of files) {
     const content = fs.readFileSync(filePath, "utf8");
     assert.doesNotMatch(
@@ -243,4 +249,69 @@ test("generic workflow resources keep model routing provider-agnostic", () => {
       );
     }
   }
+}
+
+async function createResourceFixture(t) {
+  const root = await fs.promises.mkdtemp(
+    path.join(os.tmpdir(), "pi-ma-resource-contract-"),
+  );
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }));
+
+  const agentRoot = path.join(root, "agent");
+  const skillsPath = path.join(agentRoot, "skills");
+  const agentsPath = path.join(agentRoot, "agents");
+  const extensionRoot = path.join(agentRoot, "extensions", "multi-agent");
+  const activeSource = path.join(extensionRoot, "routing.mjs");
+  const archivedSource = path.join(
+    extensionRoot,
+    "delivery",
+    "historical",
+    "routing.mjs",
+  );
+  const resources = new Map([
+    [path.join(root, CHEZMOI_IGNORE_FILENAME), "/plans/\n"],
+    [path.join(agentRoot, "AGENTS.md"), "# Generic agent resources\n"],
+    [
+      path.join(skillsPath, "delegated-delivery", "SKILL.md"),
+      '---\ndescription: "Generic workflow delivery"\n---\n',
+    ],
+    ...MANAGED_AGENT_NAMES.map((agent) => [
+      path.join(agentsPath, `${agent}.md`),
+      `---\nname: ${agent}\n---\n`,
+    ]),
+    [activeSource, 'export const route = "generic";\n'],
+    [archivedSource, 'export const historical = "nowcoding/gpt-5.6-terra";\n'],
+  ]);
+  for (const [filePath, content] of resources) {
+    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.promises.writeFile(filePath, content);
+  }
+
+  return { root, agentRoot, skillsPath, agentsPath, extensionRoot, activeSource, archivedSource };
+}
+
+test("generic workflow resources keep model routing provider-agnostic", () => {
+  const files = genericWorkflowResourcePaths();
+  assert.ok(files.includes(ROUTING_MODULE_PATH));
+  assertProviderAgnosticResources(files);
+});
+
+test("resource contract needs no historical plans and rejects active code violations", async (t) => {
+  const fixture = await createResourceFixture(t);
+  assert.equal(resolveSourceRoot([fixture.root]), fixture.root);
+  assert.equal(fs.existsSync(path.join(fixture.root, "plans")), false);
+
+  const files = genericWorkflowResourcePaths(fixture);
+  assert.ok(files.includes(fixture.activeSource));
+  assert.ok(!files.includes(fixture.archivedSource));
+  assertProviderAgnosticResources(files);
+
+  await fs.promises.writeFile(
+    fixture.activeSource,
+    'export const route = "nowcoding/gpt-5.6-terra";\n',
+  );
+  assert.throws(
+    () => assertProviderAgnosticResources(genericWorkflowResourcePaths(fixture)),
+    /routing\.mjs must not contain environment-specific identifier/,
+  );
 });

@@ -23,7 +23,7 @@ let cachedLineCount: number | null = null;
 export interface LogEntry {
 	timestamp: string;
 	module: "gate" | "paths" | "destructive";
-	action: "blocked" | "allowed" | "cancelled";
+	action: "blocked" | "allowed" | "cancelled" | "hint";
 	tool?: string;
 	command?: string;
 	path?: string;

@@ -1058,6 +1058,7 @@ export async function startJob(options: {
     summary: options.task.summary,
     mode: options.task.workspace,
     model: options.model,
+    thinking: options.task.thinking,
     state: "queued",
     cwd: options.workspace.cwd,
     sourceRoot: options.workspace.sourceRoot,
@@ -1067,6 +1068,7 @@ export async function startJob(options: {
     updatedAt: now,
     workspace: options.workspace.record,
     leases: leases.map((lease) => leaseReference(lease)) as LeaseReference[],
+    goalBinding: options.task.goalBinding,
   };
   const live: JobLiveSnapshot = {
     jobId: id,
@@ -1231,6 +1233,56 @@ export async function startJob(options: {
       }
     }
   }
+}
+
+/**
+ * Read one retained job snapshot without reconciling lifecycle state or leases.
+ *
+ * Goal audits use this observer so reading/adjudicating goal state cannot stop a
+ * child, release a lease, or alter the existing job lifecycle.
+ */
+export async function getJobSnapshotReadOnly(
+  reference: string,
+): Promise<JobSnapshot> {
+  const jobDir = await resolveJobDir(reference);
+  const job = await readJson<SubagentJobRecord>(jobPath(jobDir));
+  const processRecord = await readProcess(jobDir);
+  const supervisorState = supervisorIdentity(processRecord, jobDir);
+  const childState = childIdentity(processRecord);
+  let live: JobLiveSnapshot;
+  try {
+    live = await readJson<JobLiveSnapshot>(livePath(jobDir));
+  } catch {
+    live = {
+      jobId: job.id,
+      state: job.state,
+      updatedAt: job.updatedAt,
+      lastEventAt: job.updatedAt,
+      activitySeq: 0,
+      activity: job.state,
+      usage: emptyUsage(),
+    };
+  }
+  live.state = job.state;
+  const started = Date.parse(job.startedAt ?? job.createdAt);
+  const ended = job.endedAt ? Date.parse(job.endedAt) : Date.now();
+  const toolElapsedMs = live.currentTool
+    ? Math.max(0, Date.now() - Date.parse(live.currentTool.startedAt))
+    : undefined;
+  const pendingApprovals = TERMINAL_JOB_STATES.has(job.state)
+    ? []
+    : await listPendingApprovals(approvalDir(jobDir));
+  return {
+    job,
+    live,
+    elapsedMs: Math.max(0, ended - started),
+    toolElapsedMs,
+    processAlive: supervisorState === "owned",
+    childAlive: childState === "owned",
+    supervisorIdentity: supervisorState,
+    childIdentity: childState,
+    pendingApprovals,
+  };
 }
 
 export async function getJobSnapshot(reference: string): Promise<JobSnapshot> {

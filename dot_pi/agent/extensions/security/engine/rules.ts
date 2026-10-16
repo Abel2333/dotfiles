@@ -15,7 +15,7 @@
 
 import { parse } from "../vendor/smol-toml/index.js";
 
-export type Decision = "deny" | "ask" | "log";
+export type Decision = "deny" | "ask" | "log" | "hint";
 
 export interface BashRule {
 	name: string;
@@ -70,8 +70,8 @@ function asCondGroups(value: unknown, field: string, ruleLabel: string): string[
 }
 
 function asDecision(value: unknown, ruleLabel: string): Decision {
-	if (value === "deny" || value === "ask" || value === "log") return value;
-	throw new RulesConfigError(`${ruleLabel}: decision must be "deny", "ask", or "log" (got ${JSON.stringify(value)})`);
+	if (value === "deny" || value === "ask" || value === "log" || value === "hint") return value;
+	throw new RulesConfigError(`${ruleLabel}: decision must be "deny", "ask", "log", or "hint" (got ${JSON.stringify(value)})`);
 }
 
 function asReason(value: unknown, ruleLabel: string): string {

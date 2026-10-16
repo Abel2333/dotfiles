@@ -4,6 +4,16 @@ import {
   isToolCallEventType,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
+import {
+  renderGoalReminder,
+  removeGoalReminderMessages,
+  resolveFallbackModelTurns,
+  GOAL_REMINDER_CUSTOM_TYPE,
+} from "./goal-reminder.mjs";
+import { validateGoalBinding } from "./goal-state.mjs";
+import {
+  CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES,
+} from "./startup-contract.mjs";
 import type { AgentName, WorkspaceMode } from "./types";
 
 const READ_ONLY_COMMANDS = new Set([
@@ -45,6 +55,52 @@ const SYSTEM_INSTALL_PATTERN =
   /\b(?:sudo|doas|rpm-ostree|dnf|yum|apt(?:-get)?|pacman|zypper|apk|brew)\b/i;
 const GLOBAL_INSTALL_PATTERN =
   /\b(?:npm|pnpm|yarn)\s+(?:install|add)\b[^\n]*(?:\s-g\b|--global\b)|\bpipx?\s+install\b[^\n]*--user\b|\bcargo\s+install\b|\bgo\s+install\b/i;
+const CHILD_EXCLUDED_ORCHESTRATION_TOOLS = new Set(
+  CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES,
+);
+
+interface FrozenGoalContext {
+  version: 1;
+  jobId: string;
+  role: AgentName;
+  workspace: WorkspaceMode;
+  sourceRoot: string;
+  writableRoot: string;
+  assignment: string;
+  binding: unknown;
+}
+
+function loadFrozenGoalContext(
+  contextPath: string | undefined,
+  runtimeRoot: string | undefined,
+  role: AgentName,
+  workspace: WorkspaceMode,
+): FrozenGoalContext | undefined {
+  if (!contextPath || !runtimeRoot) return undefined;
+  try {
+    const root = fs.realpathSync(runtimeRoot);
+    const candidate = fs.realpathSync(contextPath);
+    if (!pathInside(root, candidate)) return undefined;
+    const value = JSON.parse(fs.readFileSync(candidate, "utf8")) as FrozenGoalContext;
+    if (
+      value?.version !== 1 ||
+      value.jobId !== process.env.PI_MULTI_AGENT_JOB_ID ||
+      value.role !== role ||
+      value.workspace !== workspace ||
+      typeof value.assignment !== "string" ||
+      typeof value.jobId !== "string" ||
+      !value.jobId ||
+      typeof value.sourceRoot !== "string" ||
+      typeof value.writableRoot !== "string"
+    ) {
+      return undefined;
+    }
+    return { ...value, binding: validateGoalBinding(value.binding) };
+  } catch {
+    // A malformed or legacy runtime context must not weaken existing job guards.
+    return undefined;
+  }
+}
 
 function stripQuotes(value: string): string {
   if (
@@ -153,9 +209,19 @@ async function validateWritePath(
   cwd: string,
   writableRoot: string,
   inputPath: string,
+  protectedPaths: string[] = [],
 ): Promise<string | null> {
   const root = await fs.promises.realpath(writableRoot);
   const target = await canonicalTarget(cwd, inputPath);
+  for (const protectedPath of protectedPaths) {
+    try {
+      if (target === (await fs.promises.realpath(protectedPath))) {
+        return "The frozen goal context file is immutable";
+      }
+    } catch {
+      // A missing protected path is not a writable target to protect.
+    }
+  }
   if (!pathInside(root, target)) {
     return `Write target is outside the assigned workspace: ${inputPath}`;
   }
@@ -170,8 +236,23 @@ async function validateBashWritePath(
   cwd: string,
   roots: string[],
   inputPath: string,
+  protectedPaths: string[] = [],
+  protectAncestors = false,
 ): Promise<string | null> {
   const target = await canonicalTarget(cwd, inputPath);
+  for (const protectedPath of protectedPaths) {
+    try {
+      const protectedTarget = await fs.promises.realpath(protectedPath);
+      if (
+        target === protectedTarget ||
+        (protectAncestors && pathInside(target, protectedTarget))
+      ) {
+        return "The frozen goal context file is immutable";
+      }
+    } catch {
+      // A missing protected path is not a writable target to protect.
+    }
+  }
   for (const [index, candidateRoot] of roots.entries()) {
     const root = await fs.promises.realpath(candidateRoot);
     if (!pathInside(root, target)) continue;
@@ -186,41 +267,55 @@ async function validateBashWritePath(
   return `Bash write target is outside the assigned workspace: ${inputPath}`;
 }
 
-function extractRedirectTargets(command: string): string[] {
-  const targets: string[] = [];
+type MutationTarget = {
+  path: string;
+  protectAncestors?: boolean;
+};
+
+function extractRedirectTargets(command: string): MutationTarget[] {
+  const targets: MutationTarget[] = [];
   const pattern = /(?:\d*>>?|&>)\s*("[^"]+"|'[^']+'|[^\s;&|]+)/g;
   for (const match of command.matchAll(pattern)) {
-    targets.push(stripQuotes(match[1]));
+    targets.push({ path: stripQuotes(match[1]) });
   }
   return targets;
 }
 
-function extractMutationTargets(command: string): string[] {
-  const targets: string[] = [];
+function extractMutationTargets(command: string): MutationTarget[] {
+  const targets: MutationTarget[] = [];
   const segments = command.split(/\|\||&&|\||;/);
   for (const segment of segments) {
     const words = shellWords(segment.trim());
     if (words.length === 0) continue;
     const executable = path.basename(words[0]);
     const operands = words.slice(1).filter((word) => !word.startsWith("-"));
-    if (
-      [
-        "rm",
-        "rmdir",
-        "mkdir",
-        "touch",
-        "truncate",
-        "chmod",
-        "chown",
-        "tee",
-      ].includes(executable)
-    ) {
-      targets.push(...operands);
+    if (["rm", "rmdir"].includes(executable)) {
+      const recursive = words.some(
+        (word) =>
+          word === "--recursive" ||
+          word === "-r" ||
+          word === "-R" ||
+          /^-[A-Za-z]*[rR][A-Za-z]*$/.test(word),
+      );
+      targets.push(
+        ...operands.map((candidate) => ({
+          path: candidate,
+          protectAncestors: executable === "rmdir" || recursive,
+        })),
+      );
     } else if (
-      ["cp", "mv", "ln", "install"].includes(executable) &&
-      operands.length > 0
+      ["mkdir", "touch", "truncate", "chmod", "chown", "tee"].includes(executable)
     ) {
-      targets.push(operands[operands.length - 1]);
+      targets.push(...operands.map((candidate) => ({ path: candidate })));
+    } else if (executable === "mv") {
+      targets.push(
+        ...operands.map((candidate) => ({
+          path: candidate,
+          protectAncestors: true,
+        })),
+      );
+    } else if (["cp", "ln", "install"].includes(executable) && operands.length > 0) {
+      targets.push({ path: operands[operands.length - 1] });
     }
   }
   return targets;
@@ -231,6 +326,7 @@ export async function checkMutableBash(
   cwd: string,
   writableRoot: string,
   runtimeRoot?: string,
+  protectedPaths: string[] = [],
 ): Promise<string | null> {
   if (MUTATING_GIT_PATTERN.test(command)) {
     return "Mutating Git commands are not allowed in delegated write jobs";
@@ -272,7 +368,7 @@ export async function checkMutableBash(
     ...extractRedirectTargets(command),
     ...extractMutationTargets(command),
   ];
-  for (const target of targets) {
+  for (const { path: target, protectAncestors = false } of targets) {
     if (target === "/dev/null" || target.startsWith("/dev/fd/")) continue;
     if (/[$*?{}\[\]]/.test(target)) {
       return `Cannot safely validate dynamic write target: ${target}`;
@@ -283,6 +379,8 @@ export async function checkMutableBash(
         Boolean(root),
       ),
       target,
+      protectedPaths,
+      protectAncestors,
     );
     if (violation) return violation;
   }
@@ -296,12 +394,105 @@ export default function childGuard(pi: ExtensionAPI) {
   const runtimeRoot = process.env.PI_MULTI_AGENT_RUNTIME_ROOT;
   if (!role || !mode) return;
 
+  const goalContextPath = process.env.PI_MULTI_AGENT_GOAL_CONTEXT_PATH;
+  const goalContext = loadFrozenGoalContext(
+    goalContextPath,
+    runtimeRoot,
+    role,
+    mode,
+  );
+
+  if (goalContext) {
+    const fallbackTurns = resolveFallbackModelTurns();
+    let completedTurnsSinceReminder = 0;
+    let reminderReserved = false;
+    const pendingReasons = new Set<string>(["initial frozen assignment"]);
+
+    const scheduleReminder = (reason: string) => {
+      pendingReasons.add(reason);
+    };
+
+    pi.on("session_start", () => {
+      scheduleReminder("session recovery");
+    });
+    pi.on("session_compact", () => {
+      scheduleReminder("compaction recovery");
+    });
+    pi.on("session_compact_failed", () => {
+      scheduleReminder("compaction recovery");
+    });
+    pi.on("session_tree", () => {
+      scheduleReminder("branch recovery");
+    });
+    pi.on("context", (event) => {
+      const fallbackDue =
+        pendingReasons.size === 0 &&
+        fallbackTurns > 0 &&
+        completedTurnsSinceReminder >= fallbackTurns;
+      if (pendingReasons.size === 0 && !fallbackDue) return;
+      reminderReserved = true;
+      const reasons = fallbackDue
+        ? ["periodic fallback"]
+        : [...pendingReasons];
+      const content = renderGoalReminder({
+        childBinding: goalContext.binding,
+        role,
+        workspace: mode,
+        contextPath: goalContextPath,
+        reasons,
+        fallback: fallbackDue,
+      });
+      if (!content) {
+        const stripped = removeGoalReminderMessages(event.messages);
+        return stripped.length === event.messages.length
+          ? undefined
+          : { messages: stripped };
+      }
+      return {
+        messages: [
+          ...removeGoalReminderMessages(event.messages),
+          {
+            role: "custom",
+            customType: GOAL_REMINDER_CUSTOM_TYPE,
+            content,
+            display: false,
+            timestamp: Date.now(),
+          },
+        ],
+      };
+    });
+    pi.on("turn_end", (event) => {
+      if (event.message.role !== "assistant") return;
+      const completedModelTurn =
+        event.message.stopReason !== "error" &&
+        event.message.stopReason !== "aborted";
+      if (!completedModelTurn) {
+        reminderReserved = false;
+        return;
+      }
+      if (reminderReserved) {
+        pendingReasons.clear();
+        completedTurnsSinceReminder = 0;
+        reminderReserved = false;
+      } else {
+        completedTurnsSinceReminder += 1;
+      }
+    });
+  }
+
   const writable =
     (role === "feasibility" && mode !== "research") ||
     (role === "implementer" && mode === "project");
   const readOnly = !writable;
 
   pi.on("tool_call", async (event, ctx) => {
+    const toolName = (event as { toolName?: unknown }).toolName;
+    if (typeof toolName === "string" && CHILD_EXCLUDED_ORCHESTRATION_TOOLS.has(toolName)) {
+      return {
+        block: true,
+        reason: `${role} cannot manage subagents or branch goals`,
+      };
+    }
     const writePath = isToolCallEventType("write", event)
       ? event.input.path
       : isToolCallEventType("edit", event)
@@ -311,7 +502,12 @@ export default function childGuard(pi: ExtensionAPI) {
       if (readOnly || !writableRoot) {
         return { block: true, reason: `${role} is read-only in ${mode} mode` };
       }
-      const reason = await validateWritePath(ctx.cwd, writableRoot, writePath);
+      const reason = await validateWritePath(
+        ctx.cwd,
+        writableRoot,
+        writePath,
+        goalContext && goalContextPath ? [goalContextPath] : [],
+      );
       if (reason) return { block: true, reason };
       return;
     }
@@ -324,6 +520,7 @@ export default function childGuard(pi: ExtensionAPI) {
             ctx.cwd,
             writableRoot!,
             runtimeRoot,
+            goalContext && goalContextPath ? [goalContextPath] : [],
           );
       if (reason) return { block: true, reason };
     }

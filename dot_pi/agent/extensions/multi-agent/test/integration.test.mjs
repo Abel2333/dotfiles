@@ -401,7 +401,26 @@ test("Pi-loaded integration boundaries", { concurrency: 1 }, async (t) => {
       assert.equal(result.cwd, root);
       assert.ok(result.tools.includes("edit"));
       assert.ok(result.tools.includes("write"));
-      assert.equal(result.excluded, "subagent");
+      assert.ok(result.tools.includes("subagent_metrics"));
+      assert.equal(result.tools.includes("subagent"), false);
+      for (const tool of [
+        "agent_goal",
+        "agent_goal_set",
+        "agent_goal_revise",
+        "agent_goal_record",
+        "agent_goal_reaccept",
+        "agent_goal_complete",
+        "agent_goal_abandon",
+      ]) {
+        assert.equal(result.tools.includes(tool), false, tool);
+      }
+      for (const tool of ["subagent_start", "subagent_start_many", "subagent_start_bound", "subagent_start_many_bound"]) {
+        assert.equal(result.tools.includes(tool), false, tool);
+      }
+      assert.equal(
+        result.excluded,
+        "subagent,agent_goal,agent_goal_set,agent_goal_revise,agent_goal_record,agent_goal_reaccept,agent_goal_complete,agent_goal_abandon,subagent_start,subagent_start_many,subagent_start_bound,subagent_start_many_bound",
+      );
       assert.equal(result.role, "implementer");
       assert.equal(result.mode, "project");
       assert.equal(result.writableRoot, root);
@@ -650,10 +669,11 @@ test("Pi-loaded integration boundaries", { concurrency: 1 }, async (t) => {
       const guardPath = path.join(EXTENSION_ROOT, "child-guard.ts");
       await runDriver(
         root,
-        `import * as fs from "node:fs";\nimport * as path from "node:path";\nimport { acquireFeasibilityLease, acquireImplementerLeases, createJobId, startJob, waitForJob } from ${JSON.stringify(JOBS_PATH)};\nexport default async function(){ const id=createJobId(); const lease=await acquireFeasibilityLease(id); const implementerLeases=await acquireImplementerLeases(${JSON.stringify(worktree)},id,undefined,0); const snapshot=await startJob({id,config:{name:"feasibility",description:"test",systemPrompt:"test",filePath:"test"},task:{agent:"feasibility",task:"test",workspace:"research"},model:"invalid/model",workspace:{mode:"research",cwd:path.join(${JSON.stringify(root)},"missing"),sourceRoot:${JSON.stringify(root)}},feasibilityLease:lease,implementerLeases,guardPath:${JSON.stringify(guardPath)}}); const final=await waitForJob(snapshot.job.id,10); fs.writeFileSync(${JSON.stringify(output)},JSON.stringify({state:final.job.state,leaseExists:fs.existsSync(lease.path),implementerLeaseExists:implementerLeases.map(item=>fs.existsSync(item.path))})); }\n`,
+        `import * as fs from "node:fs";\nimport * as path from "node:path";\nimport { acquireFeasibilityLease, acquireImplementerLeases, createJobId, startJob, waitForJob } from ${JSON.stringify(JOBS_PATH)};\nexport default async function(){ const id=createJobId(); const lease=await acquireFeasibilityLease(id); const implementerLeases=await acquireImplementerLeases(${JSON.stringify(worktree)},id,undefined,0); const snapshot=await startJob({id,config:{name:"feasibility",description:"test",systemPrompt:"test",filePath:"test"},task:{agent:"feasibility",task:"test",workspace:"research",thinking:"medium"},model:"invalid/model",workspace:{mode:"research",cwd:path.join(${JSON.stringify(root)},"missing"),sourceRoot:${JSON.stringify(root)}},feasibilityLease:lease,implementerLeases,guardPath:${JSON.stringify(guardPath)}}); const final=await waitForJob(snapshot.job.id,10); fs.writeFileSync(${JSON.stringify(output)},JSON.stringify({state:final.job.state,thinking:final.job.thinking,leaseExists:fs.existsSync(lease.path),implementerLeaseExists:implementerLeases.map(item=>fs.existsSync(item.path))})); }\n`,
       );
       const result = JSON.parse(await fs.promises.readFile(output, "utf8"));
       assert.equal(result.state, "failed");
+      assert.equal(result.thinking, "medium");
       assert.equal(result.leaseExists, false);
       assert.deepEqual(result.implementerLeaseExists, [false, false]);
     },

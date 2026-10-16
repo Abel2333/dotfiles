@@ -1,7 +1,7 @@
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -9,6 +9,175 @@ const MAX_STREAM_BYTES = 24 * 1024;
 const MAX_FRAME_BYTES = 6 * 1024 * 1024;
 const MAX_COMMAND_BYTES = 100_000;
 const WORKER = fileURLToPath(new URL("./kernel.py", import.meta.url));
+
+/** Default registered project ID selected when callers omit `project`. */
+export const DEFAULT_PROJECT_ID = "pi-python-repl";
+
+/**
+ * Return the home used by both the runtime and security display/audit logic.
+ * PI_SECURITY_POLICY_HOME preserves the parent user's policy root in delegated
+ * environments whose HOME may differ.
+ * @param {Record<string, string | undefined>} environment Process environment that may carry the parent policy home.
+ * @returns {string} The selected user home directory.
+ */
+export function pythonProjectHome(environment = process.env) {
+  const configured = environment?.PI_SECURITY_POLICY_HOME;
+  return typeof configured === "string" && configured ? configured : homedir();
+}
+
+/** Canonical root that contains every production Python uv project. */
+export const PROJECT_ROOT = projectRootForHome(pythonProjectHome());
+
+/**
+ * Map trusted project IDs to one fixed child directory below PROJECT_ROOT.
+ * Tool input can select only these IDs; it can never provide a filesystem path.
+ */
+export const PROJECT_REGISTRY = Object.freeze({
+  [DEFAULT_PROJECT_ID]: DEFAULT_PROJECT_ID,
+});
+
+const SAFE_PROJECT_ID = /^[A-Za-z0-9_-]+$/;
+
+function pathInside(root, candidate) {
+  const child = relative(root, candidate);
+  return child === "" || (!child.startsWith(`..${sep}`) && child !== ".." && !isAbsolute(child));
+}
+
+function canonicalPath(candidate) {
+  try {
+    return realpathSync(candidate);
+  } catch {
+    return resolve(candidate);
+  }
+}
+
+function interpreterState(projectPath) {
+  const venv = join(projectPath, ".venv");
+  const bin = join(venv, "bin");
+  const python = join(bin, "python");
+  try {
+    const resolvedVenv = realpathSync(venv);
+    const resolvedBin = realpathSync(bin);
+    if (!pathInside(projectPath, resolvedVenv) || !pathInside(resolvedVenv, resolvedBin)) {
+      return { python, ready: false };
+    }
+    const resolvedPython = realpathSync(python);
+    const details = statSync(resolvedPython);
+    accessSync(resolvedPython, constants.X_OK);
+    return { python, ready: details.isFile() };
+  } catch {
+    return { python, ready: false };
+  }
+}
+
+function assertReady(project) {
+  const current = interpreterState(project.path);
+  if (!current.ready) {
+    throw new Error(
+      `Missing or invalid uv environment for Python project ${JSON.stringify(project.id)} at ${project.path}; expected an executable regular file at ${current.python}. Prepare it manually as documented; no automatic installation is performed.`,
+    );
+  }
+  return { ...project, python: current.python, ready: true };
+}
+
+function cancellationBeforeStart() {
+  return new Error("Python execution cancelled before starting; globals unchanged.");
+}
+
+function cancellationAfterProjectReset(previous, target, selected) {
+  return `Python execution cancelled while changing project from ${JSON.stringify(previous)} to ${JSON.stringify(target)}; project ${JSON.stringify(selected)} remains selected. Python memory cleared; code was not replayed. Files and external effects are not undone.`;
+}
+
+function cancellationAfterProjectChange(project) {
+  return `Python execution cancelled after selecting project ${JSON.stringify(project)}; Python memory cleared; code was not replayed. Files and external effects are not undone.`;
+}
+
+function registryHas(registry, id) {
+  if (registry instanceof Map) return registry.has(id);
+  return registry !== null && typeof registry === "object" && Object.prototype.hasOwnProperty.call(registry, id);
+}
+
+function registryValue(registry, id) {
+  return registry instanceof Map ? registry.get(id) : registry[id];
+}
+
+function registryIds(registry) {
+  return registry instanceof Map ? [...registry.keys()] : Object.keys(registry ?? {});
+}
+
+function validateProjectId(projectId) {
+  if (typeof projectId !== "string" || !SAFE_PROJECT_ID.test(projectId) || projectId.includes("..")) {
+    throw new Error(`Invalid Python project ID ${JSON.stringify(projectId)}; use a registered ID under ~/Tools/pyenvs.`);
+  }
+}
+
+function validateRegistryEntry(projectId, entry) {
+  if (
+    typeof entry !== "string" ||
+    !entry ||
+    isAbsolute(entry) ||
+    entry.includes("/") ||
+    entry.includes("\\") ||
+    entry.includes("..") ||
+    !SAFE_PROJECT_ID.test(entry)
+  ) {
+    throw new Error(`Invalid registry path for Python project ID ${JSON.stringify(projectId)}.`);
+  }
+}
+
+/**
+ * Return the fixed Python project root for a user home directory.
+ *
+ * @param {string} home User home directory.
+ * @returns {string} The permitted uv project root.
+ */
+export function projectRootForHome(home = homedir()) {
+  if (typeof home !== "string" || !home) throw new Error("Python project home must be a nonempty path.");
+  return resolve(home, "Tools", "pyenvs");
+}
+
+/**
+ * Resolve one registered Python project without scanning the filesystem.
+ *
+ * @param {string} projectId Registered environment ID.
+ * @param {{ registry?: object|Map, projectsRoot?: string, root?: string, home?: string }} options Registry and root overrides used by deterministic callers.
+ * @returns {{ id: string, path: string, python: string, ready: boolean }} Normalized project metadata.
+ * @throws {Error} If the ID, registry entry, or root boundary is invalid.
+ */
+export function describeProject(projectId = DEFAULT_PROJECT_ID, options = {}) {
+  validateProjectId(projectId);
+  const registry = options.registry ?? PROJECT_REGISTRY;
+  if (!registryHas(registry, projectId)) {
+    const registered = registryIds(registry).join(", ") || "none";
+    throw new Error(`Unknown Python project ID ${JSON.stringify(projectId)}; registered IDs: ${registered}.`);
+  }
+  const entry = registryValue(registry, projectId);
+  validateRegistryEntry(projectId, entry);
+
+  const configuredRoot = options.projectsRoot ?? options.root ?? projectRootForHome(options.home ?? pythonProjectHome());
+  if (typeof configuredRoot !== "string" || !configuredRoot) throw new Error("Python project root must be a nonempty path.");
+  const root = canonicalPath(resolve(configuredRoot));
+  const candidate = resolve(root, entry);
+  if (!pathInside(root, candidate)) {
+    throw new Error(`Python project ID ${JSON.stringify(projectId)} resolves outside ~/Tools/pyenvs.`);
+  }
+  const projectPath = canonicalPath(candidate);
+  if (!pathInside(root, projectPath)) {
+    throw new Error(`Python project ID ${JSON.stringify(projectId)} resolves outside ~/Tools/pyenvs.`);
+  }
+  const python = join(projectPath, ".venv", "bin", "python");
+  const environment = interpreterState(projectPath);
+  return {
+    id: projectId,
+    path: projectPath,
+    python,
+    ready: environment.ready,
+  };
+}
+
+function busyError() {
+  return new Error("Python kernel is busy; wait for execution to finish or reset it.");
+}
 
 class OutputCapture {
   constructor(id) {
@@ -46,16 +215,29 @@ class OutputCapture {
 }
 
 /**
- * Own one lazy uv Python kernel. No processes start in the constructor.
- * Options select a dedicated uv project and injectable timers for deterministic
- * deadline tests. Never use this class as a sandbox; it executes approved code.
+ * Own one lazy uv Python kernel and one registered project selection.
+ *
+ * The constructor accepts a fixed registry/root override for deterministic
+ * tests; normal extension use relies on PROJECT_REGISTRY and ~/Tools/pyenvs.
+ * No process starts until exec is called.
  */
 export class PythonKernel {
-  constructor({ project = join(homedir(), "Tools", "pyenvs", "pi-python-repl"), clock = globalThis } = {}) {
-    this.project = project;
-    this.clock = clock;
+  constructor(options = {}) {
+    const registry = options.registry ?? options.projects ?? PROJECT_REGISTRY;
+    const projectsRoot = options.projectsRoot ?? options.root ?? PROJECT_ROOT;
+    const requestedId = options.projectId ?? options.project ?? DEFAULT_PROJECT_ID;
+    this.registry = registry instanceof Map ? new Map(registry) : Object.freeze({ ...registry });
+    this.projectsRoot = resolve(projectsRoot);
+    const selected = describeProject(requestedId, { registry: this.registry, projectsRoot: this.projectsRoot });
+    this.projectId = selected.id;
+    this.project = selected.path;
+    this.selected = selected;
+    this.clock = options.clock ?? globalThis;
+    this.environment = options.environment ?? options.env ?? process.env;
     this.child = undefined;
     this.pending = undefined;
+    this.stopping = undefined;
+    this.exited = undefined;
     this.frame = Buffer.alloc(0);
     this.generation = 0;
     this.reason = "Not started. Previous session memory is not restored.";
@@ -64,11 +246,17 @@ export class PythonKernel {
     this.sequence = 0;
   }
 
+  _describe(projectId) {
+    return describeProject(projectId, { registry: this.registry, projectsRoot: this.projectsRoot });
+  }
+
   /** Return cached metadata without starting Python or evaluating user objects. */
   status() {
     return {
-      running: Boolean(this.child), busy: Boolean(this.pending),
-      project: this.project, interpreter: this.interpreter ?? null,
+      running: Boolean(this.child), busy: Boolean(this.pending || this.stopping),
+      projectId: this.projectId, project: this.project, projectPath: this.project,
+      projectReady: interpreterState(this.project).ready,
+      interpreter: this.interpreter ?? null,
       pid: this.workerPid ?? null, cwd: this.cwd ?? null,
       generation: this.generation, reason: this.reason,
       variables: this.variables.map((item) => ({ ...item })),
@@ -76,17 +264,71 @@ export class PythonKernel {
     };
   }
 
+  /**
+   * Select a registered project, clearing the old kernel only after validation.
+   * Omitted selection means the default ID; an active non-default selection
+   * therefore requires an explicit ID to prevent accidental environment changes.
+   *
+   * @param {string|undefined} projectId Requested registered ID.
+   * @param {{ requireEnvironment?: boolean, signal?: AbortSignal }} options Require an existing venv and observe cancellation before a switch reset.
+   * @returns {Promise<boolean>} Whether the selection changed.
+   * @throws {Error} For invalid targets, cancellation, or a busy kernel.
+   */
+  async selectProject(projectId, { requireEnvironment = false, signal } = {}) {
+    const implicitDefault = projectId === undefined;
+    const requestedId = implicitDefault ? DEFAULT_PROJECT_ID : projectId;
+    if (implicitDefault && this.projectId !== DEFAULT_PROJECT_ID) {
+      throw new Error(
+        `Python project is currently ${JSON.stringify(this.projectId)}; specify project explicitly. Omitting project selects the default ${JSON.stringify(DEFAULT_PROJECT_ID)}.`,
+      );
+    }
+    const target = this._describe(requestedId);
+    if (this.pending || this.stopping) throw busyError();
+    if (target.id === this.projectId) {
+      const selected = requireEnvironment ? assertReady(target) : target;
+      this.project = selected.path;
+      this.selected = selected;
+      return false;
+    }
+    const selected = assertReady(target);
+    if (signal?.aborted) throw cancellationBeforeStart();
+    const previous = this.projectId;
+    await this.reset(`Project changed from ${JSON.stringify(previous)} to ${JSON.stringify(selected.id)}.`);
+    if (signal?.aborted) {
+      this.reason = cancellationAfterProjectReset(previous, selected.id, previous);
+      throw new Error(this.reason);
+    }
+    this.projectId = selected.id;
+    this.project = selected.path;
+    this.selected = selected;
+    this.reason = `Project ${JSON.stringify(selected.id)} selected; kernel is idle and will start lazily.`;
+    return true;
+  }
+
+  /** Return to the registered default selection after a lifecycle reset. */
+  selectDefaultProject() {
+    const target = this._describe(DEFAULT_PROJECT_ID);
+    this.projectId = target.id;
+    this.project = target.path;
+    this.selected = target;
+    this.reason = `${this.reason} Default project selected.`;
+  }
+
   start(cwd) {
     if (process.platform === "win32") throw new Error("Python REPL currently requires POSIX process groups.");
-    if (!existsSync(join(this.project, ".venv", "bin", "python"))) {
-      throw new Error(`Missing uv environment: ${this.project}. Follow python-repl/README.md setup.`);
+    const selected = this.selected;
+    if (!selected?.ready) {
+      throw new Error(`Missing or invalid uv environment for Python project ${JSON.stringify(this.projectId)} at ${this.project}.`);
     }
-    const env = { ...process.env, MPLBACKEND: "Agg", PYTHONUNBUFFERED: "1" };
+    this.project = selected.path;
+    const env = { ...this.environment, MPLBACKEND: "Agg", PYTHONUNBUFFERED: "1" };
     // An inherited UV_PROJECT_ENVIRONMENT or VIRTUAL_ENV must never redirect
     // this tool into a different project or the system interpreter.
     for (const key of Object.keys(env)) {
       if (key.startsWith("UV_") || key === "VIRTUAL_ENV" || key.startsWith("PYTHON")) delete env[key];
     }
+    env.MPLBACKEND = "Agg";
+    env.PYTHONUNBUFFERED = "1";
     const child = spawn("uv", [
       "--no-config", "run", "--project", this.project, "--offline", "--no-sync",
       "python", "-I", "-u", WORKER, this.project,
@@ -94,7 +336,7 @@ export class PythonKernel {
     this.child = child;
     this.frame = Buffer.alloc(0);
     this.cwd = cwd;
-    this.reason = "Kernel starting; globals are fresh.";
+    this.reason = `Kernel starting in project ${JSON.stringify(this.projectId)}; globals are fresh.`;
     child.stdout.on("data", (data) => {
       if (this.child !== child) return;
       this.pending?.stdout.push(data);
@@ -140,9 +382,9 @@ export class PythonKernel {
     child.once("exit", (code, signal) => {
       if (this.child === child) void this.reset(`Kernel exited (${signal ?? code}).`);
     });
-    this.exited = new Promise((resolve) => {
-      child.once("exit", resolve);
-      child.once("error", resolve);
+    this.exited = new Promise((resolveExit) => {
+      child.once("exit", resolveExit);
+      child.once("error", resolveExit);
     });
   }
 
@@ -173,27 +415,44 @@ export class PythonKernel {
 
   /**
    * Execute source in the live namespace and return captured output and PNGs.
-   * cwd is used at first launch; os.chdir persists until reset. Timeout seconds
-   * includes startup. Abort, exit and protocol errors reject and discard memory.
-   * Concurrent requests reject; callers must serialize executions.
+   * The optional project is a registered ID; changing it clears the old kernel.
+   *
+   * @param {string} command Python source.
+   * @param {{ project?: string, projectId?: string, cwd?: string, timeout?: number, signal?: AbortSignal }} options Execution options.
+   * @returns {Promise<object>} Bounded execution result.
+   * @throws {Error} For invalid input, invalid project, busy state, timeout, or cancellation.
    */
-  async exec(command, { cwd = process.cwd(), timeout = 30, signal } = {}) {
+  async exec(command, options = {}) {
     if (typeof command !== "string" || !command.trim() || Buffer.byteLength(command) > MAX_COMMAND_BYTES) {
       throw new Error("command must be nonempty Python source of at most 100000 UTF-8 bytes.");
     }
+    const timeout = options.timeout ?? 30;
     if (!Number.isFinite(timeout) || timeout < 1 || timeout > 600) throw new Error("timeout must be 1..600 seconds.");
-    if (signal?.aborted) throw new Error("Python execution cancelled before starting; globals unchanged.");
-    if (this.pending) throw new Error("Python kernel is busy; wait for execution to finish or reset it.");
-    if (this.stopping) await this.stopping;
-    if (signal?.aborted) throw new Error("Python execution cancelled before starting; globals unchanged.");
-    if (this.pending) throw new Error("Python kernel is busy; wait for execution to finish or reset it.");
-    if (!this.child) this.start(cwd);
-    return new Promise((resolve, reject) => {
+    const signal = options.signal;
+    if (this.stopping) throw busyError();
+    if (signal?.aborted) throw cancellationBeforeStart();
+    if (options.projectId !== undefined && options.project !== undefined && options.projectId !== options.project) {
+      throw new Error("Specify only one Python project ID.");
+    }
+    const requestedProject = options.projectId ?? options.project;
+    const generationBeforeSelection = this.generation;
+    if (this.pending || this.stopping) throw busyError();
+    const switched = await this.selectProject(requestedProject, { requireEnvironment: true, signal });
+    if (this.pending || this.stopping) throw busyError();
+    if (signal?.aborted) {
+      if (switched || this.generation !== generationBeforeSelection) {
+        this.reason = cancellationAfterProjectChange(this.projectId);
+        throw new Error(this.reason);
+      }
+      throw cancellationBeforeStart();
+    }
+    if (!this.child) this.start(options.cwd ?? process.cwd());
+    return new Promise((resolveResult, reject) => {
       const id = randomUUID();
       const abort = () => { void this.reset("Python execution cancelled."); };
       const timer = this.clock.setTimeout(() => { void this.reset(`Python execution timed out after ${timeout}s.`); }, timeout * 1000);
       this.pending = {
-        id, resolve, reject, stdout: new OutputCapture(id), stderr: new OutputCapture(id),
+        id, resolve: resolveResult, reject, stdout: new OutputCapture(id), stderr: new OutputCapture(id),
         cleanup: () => {
           this.clock.clearTimeout(timer);
           signal?.removeEventListener("abort", abort);
@@ -212,6 +471,7 @@ export class PythonKernel {
     if (this.stopping) return this.stopping;
     const child = this.child;
     const pending = this.pending;
+    const exited = this.exited;
     this.child = undefined;
     this.pending = undefined;
     this.variables = [];
@@ -224,19 +484,23 @@ export class PythonKernel {
     this.reason = `${reason} Python memory cleared; code was not replayed. Files and external effects are not undone.`;
     this.generation += 1;
     pending?.cleanup();
-    this.stopping = (async () => {
+    const stopping = (async () => {
       try {
         if (child?.pid) {
           try { process.kill(-child.pid, "SIGKILL"); }
           catch (error) { if (error.code !== "ESRCH") throw error; }
         }
-        if (child && child.exitCode === null && child.signalCode === null && child.pid) await this.exited;
+        if (child && child.exitCode === null && child.signalCode === null && child.pid && exited) await exited;
       } finally {
         for (const stream of child?.stdio ?? []) stream?.destroy();
         pending?.reject(new Error(this.reason));
       }
     })();
-    try { await this.stopping; }
-    finally { this.stopping = undefined; }
+    this.stopping = stopping;
+    try { await stopping; }
+    finally {
+      if (this.stopping === stopping) this.stopping = undefined;
+      if (this.exited === exited) this.exited = undefined;
+    }
   }
 }

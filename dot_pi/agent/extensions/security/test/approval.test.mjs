@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -130,15 +131,35 @@ test("expired and aborted approval waits fail closed without polling delays", as
   });
 });
 
-test("approval request bounds display text without weakening exact binding", async () => {
+test("input digest binds the selected Python project as part of the full tool input", async () => {
+  await withApprovalRoot(async (root) => {
+    const first = await createRequest(root, {
+      toolName: "python",
+      input: { action: "exec", project: "alpha", command: "value = 1" },
+      command: "value = 1",
+    });
+    const second = await createRequest(root, {
+      toolName: "python",
+      input: { action: "exec", project: "beta", command: "value = 1" },
+      command: "value = 1",
+    });
+    assert.notEqual(first.inputDigest, second.inputDigest);
+  });
+});
+
+test("approval request truncates display text while its digest binds complete input", async () => {
   await withApprovalRoot(async (root) => {
     const longCommand = "x".repeat(20_000);
     const request = await createRequest(root, {
       command: longCommand,
       input: { command: longCommand },
     });
-    assert.ok(request.command.length <= 8192);
-    assert.match(request.command, /display truncated/);
-    assert.equal(request.inputDigest.length, 64);
+    assert.equal(request.command, `${longCommand.slice(0, 8168)}\n[display truncated]`);
+    assert.equal(
+      request.inputDigest,
+      createHash("sha256")
+        .update(JSON.stringify({ toolName: "bash", input: { command: longCommand } }))
+        .digest("hex"),
+    );
   });
 });

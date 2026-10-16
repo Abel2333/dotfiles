@@ -1,52 +1,144 @@
-profile = "fox"
+model = "gpt-5.6-terra"
+model_reasoning_effort = "high"
+[projects."/home/abel/Code/work/xiaojin"]
+trust_level = "trusted"
 
-[model_providers.fox]
-name = "fox"
-base_url = "https://code.newcli.com/codex/v1"
-wire_api = "responses"
-requires_openai_auth = true
-env_key = "CODEX_API_KEY_FOX"
+[projects."/home/abel/Code/work/plan-a-conversation"]
+trust_level = "trusted"
 
-[model_providers.gac]
-name = "gac"
-base_url = "https://gaccode.com/codex/v1"
-wire_api = "responses"
-env_key = "CODEX_API_KEY"
+[projects."/home/abel/Code/work/xiaojin/knowledge-base"]
+trust_level = "trusted"
 
-[model_providers.smm]
-name = "smm"
-base_url = "http://newapi.dev.ai.smm.cn/v1"
-wire_api = "responses"
-env_key = "CODEX_API_KEY_SMM"
+[projects."/home/abel/Code/work/smm-report-generation"]
+trust_level = "trusted"
 
-[profiles.gac]
-model_provider = "gac"
-model = "gpt-5.4"
-model_reasoning_effort = "medium"
-approval_policy = "on-request"
-personality = "pragmatic"
+[projects."/home/abel"]
+trust_level = "trusted"
 
-[profiles.fox]
-model_provider = "fox"
-model = "gpt-5.4"
-model_reasoning_effort = "medium"
-approval_policy = "on-request"
-personality = "pragmatic"
+[projects."/home/abel/Code/work/xiaojin/meeting-collection"]
+trust_level = "trusted"
 
-[profiles.smm]
-model_provider = "smm"
-model = "gpt-5.4"
-model_reasoning_effort = "medium"
-approval_policy = "on-request"
-personality = "pragmatic"
+[projects."/home/abel/Code/work/xiaojin/xiaojin-v2-deploy"]
+trust_level = "trusted"
 
-[notice]
-"hide_gpt-5.1-codex-max_migration_prompt" = true
+[projects."/home/abel/Code/personal/casket"]
+trust_level = "trusted"
 
-[notice.model_migrations]
-"gpt-5.1-codex-max" = "gpt-5.2-codex"
-"gpt-5.2-codex" = "gpt-5.3-codex"
-"gpt-5.3-codex" = "gpt-5.4"
+[projects."/home/abel/Code/news-search"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/langfuse-data"]
+trust_level = "trusted"
+
+[projects."/home/abel/.config/nushell"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/personal/novelfmt"]
+trust_level = "trusted"
+
+[projects."/home/abel/.config/home-manager"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/personal/novelfmt-ml"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/elasticsearch-data-init"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/indicator-metric"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/mcp_tools_col"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/doc_parser"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/file-analysis"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/test"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/unlogin-indicator"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/stop-resasoning"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/file-citation"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/holdplace-improve"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/faster-news-search"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/language-error"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/trial-instruction"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/404-news"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/no-image"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/indicator-db"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/master"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/low-cache"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/base64-image"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/remove-last-value"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/more-type-of-chart"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/satistics-file-time"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/ds-pro-error"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/remove-news-filter"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/recommand-query"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/refuse-privacy"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/intent-clarification"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/generate-title"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/calculation-rename"]
+trust_level = "trusted"
+
+[projects."/home/abel/Code/work/xiaojin/xiaojin_langgraph/change-news-source"]
+trust_level = "trusted"
 
 [tui.model_availability_nux]
 "gpt-5.5" = 4
+"gpt-5.6-sol" = 4
+gpt-6-astra = 3
+
+[notice.model_migrations]
+"gpt-5.4" = "gpt-5.5"

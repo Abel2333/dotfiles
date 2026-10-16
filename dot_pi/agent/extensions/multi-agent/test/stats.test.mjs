@@ -29,13 +29,22 @@ function snapshot(id, agent, model, state, options = {}) {
   };
 }
 
-function toolEntry(id, action, jobs) {
+function toolEntry(
+  id,
+  action,
+  jobs,
+  toolName = "subagent",
+  isError = false,
+  toolCallId = id,
+) {
   return {
     type: "message",
     id,
     message: {
       role: "toolResult",
-      toolName: "subagent",
+      toolCallId,
+      toolName,
+      isError,
       details: { action, jobs: jobs.map((job) => ({ job: { id: job } })) },
     },
   };
@@ -44,6 +53,7 @@ function toolEntry(id, action, jobs) {
 test("stats history collects only active-branch subagent details and deduplicates job IDs", () => {
   const entries = [
     toolEntry("start", "start", ["job-1"]),
+    toolEntry("start-many", "start", ["job-2"], "subagent_start_many"),
     toolEntry("wait", "wait", ["job-1", "job-2"]),
     toolEntry("result", "result", ["job-1"]),
     toolEntry("many", "wait_many", ["job-1", "job-1", "job-2"]),
@@ -58,6 +68,7 @@ test("stats history collects only active-branch subagent details and deduplicate
     jobIds: ["job-1", "job-2"],
     actionEvents: [
       { jobId: "job-1", action: "start" },
+      { jobId: "job-2", action: "start" },
       { jobId: "job-1", action: "wait" },
       { jobId: "job-2", action: "wait" },
       { jobId: "job-1", action: "result" },
@@ -71,6 +82,7 @@ test("stats history collects only active-branch subagent details and deduplicate
 test("stats aggregates each retained live snapshot once by role and model", () => {
   const history = collectSubagentHistory([
     toolEntry("start", "start", ["job-1"]),
+    toolEntry("start-many", "start", ["job-2"], "subagent_start_many"),
     toolEntry("wait", "wait", ["job-1", "job-2"]),
     toolEntry("result", "result", ["job-1"]),
     toolEntry("many", "wait_many", ["job-1", "job-1", "job-2"]),
@@ -104,7 +116,7 @@ test("stats aggregates each retained live snapshot once by role and model", () =
     wallMs: 8000,
   });
   assert.deepEqual(stats.child.actions, {
-    start: 1,
+    start: 2,
     wait: 4,
     status: 0,
     result: 1,
@@ -119,7 +131,7 @@ test("stats aggregates each retained live snapshot once by role and model", () =
       usage: usage(30, 40, 5, 6, 2.5, 100, 3),
       timing: { queuedMs: 3000, runningMs: 0, wallMs: 3000 },
       actions: {
-        start: 0,
+        start: 1,
         wait: 2,
         status: 0,
         result: 0,
@@ -177,12 +189,44 @@ test("stats history ignores display snapshots for unrelated jobs", () => {
   assert.equal(stats.child.usage.cost, 1.25);
 });
 
-test("stats history retains authorization as a direct job reference", () => {
+test("stats history recognizes fixed startup results and ignores failed or unrelated observations", () => {
+  const history = collectSubagentHistory([
+    toolEntry("ordinary", "start", ["ordinary-job"], "subagent_start"),
+    toolEntry("bound-many", "start", ["bound-first", "bound-second"], "subagent_start_many_bound"),
+    toolEntry("failed", "start", ["failed-job"], "subagent_start", true),
+    toolEntry("manual", "start", ["manual-job"], "subagent_start", false, ""),
+    toolEntry("status", "status", ["ordinary-job", "foreign-job"]),
+    {
+      type: "message",
+      id: "goal-observation",
+      message: {
+        role: "toolResult",
+        toolName: "agent_goal",
+        details: { operation: "get", audit: { observations: [{ job: { id: "foreign-job" } }] } },
+      },
+    },
+  ]);
+  assert.deepEqual(history, {
+    jobIds: ["ordinary-job", "bound-first", "bound-second"],
+    actionEvents: [
+      { jobId: "ordinary-job", action: "start" },
+      { jobId: "bound-first", action: "start" },
+      { jobId: "bound-second", action: "start" },
+      { jobId: "ordinary-job", action: "status" },
+    ],
+  });
+});
+
+test("stats history retains authorization only after an owned launch result", () => {
   assert.deepEqual(
-    collectSubagentHistory([toolEntry("authorize", "authorize", ["approval-job"])]),
+    collectSubagentHistory([
+      toolEntry("start", "start", ["approval-job"], "subagent_start_bound"),
+      toolEntry("authorize", "authorize", ["approval-job"]),
+      toolEntry("foreign-authorize", "authorize", ["foreign-job"]),
+    ]),
     {
       jobIds: ["approval-job"],
-      actionEvents: [],
+      actionEvents: [{ jobId: "approval-job", action: "start" }],
     },
   );
 });

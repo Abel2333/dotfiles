@@ -2,7 +2,7 @@
  * Security Extension
  *
  *   1. Permission gate    - TOML-rule-driven interception of tool calls
- *                           (deny/ask/log), see gate.ts and
+ *                           (deny/ask/log/hint), see gate.ts and
  *                           ~/.pi/agent/security-rules.toml
  *   2. Session guard      - confirm before clearing or switching sessions,
  *                           see session-guard.ts
@@ -67,7 +67,13 @@ export default function (pi: ExtensionAPI) {
 
 			const lines = logs.map((e) => {
 				const ts = e.timestamp.slice(0, 19).replace("T", " ");
-				const icon = e.action === "blocked" ? "BLOCK" : e.action === "allowed" ? "ALLOW" : "CANCEL";
+				const icon = e.action === "blocked"
+					? "BLOCK"
+					: e.action === "hint"
+						? "HINT"
+						: e.action === "allowed"
+							? "ALLOW"
+							: "CANCEL";
 				const detail = e.command
 					? e.command.slice(0, 50)
 					: e.path

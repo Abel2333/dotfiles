@@ -15,3 +15,5 @@ nodejs = "latest"     # Node.js runtime
 prettier = "latest"   # Code formatter (npm backend)
 codex = "latest"      # OpenAI Codex CLI
 "npm:@earendil-works/pi-coding-agent" = "latest"  # Pi coding agent; npm backend 跑 node CLI,支持扩展的 node:sqlite(aqua/bun 版不支持)
+pandoc = "latest"
+python = "3.14.7"
