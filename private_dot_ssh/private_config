@@ -16,6 +16,7 @@ Host codeberg.org
     User git
     IdentityFile ~/.ssh/personal-ssh-key
     RequestTTY no
+    AddressFamily inet
 
 Host Forumtux
     HostName 100.96.95.54
