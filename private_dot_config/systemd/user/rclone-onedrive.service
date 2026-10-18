@@ -1,14 +1,29 @@
 [Unit]
 Description=Mount OneDrive via rclone
+Documentation=https://rclone.org/commands/rclone_mount/
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
+# Clear a stale FUSE mount left behind by an unclean shutdown before mounting
+# again; otherwise mkdir/mountpoint fail with "Transport endpoint is not connected".
+# Query the mount table instead of stat-ing the path: a stale FUSE mount makes
+# stat() fail, which would wrongly skip the cleanup it is meant to trigger.
+ExecStartPre=/bin/sh -c '/usr/bin/findmnt -M %h/OneDrive -t fuse.rclone >/dev/null 2>&1 && /usr/bin/fusermount3 -uz %h/OneDrive || true; /usr/bin/mkdir -p %h/OneDrive'
 ExecStart=/usr/bin/rclone mount OneDrive: %h/OneDrive \
-    --vfs-cache-mode writes \
-    --log-level INFO
-ExecStop=/bin/fusermount -u %h/OneDrive
+    --vfs-cache-mode full \
+    --vfs-cache-max-size 10G \
+    --vfs-cache-min-free-space 20G \
+    --vfs-cache-max-age 1h \
+    --vfs-write-back 0 \
+    --log-level NOTICE
+# Block until the FUSE mount is actually usable, not merely until the process
+# exists, so units that Require= this one cannot race against a half-mounted FS.
+ExecStartPost=/bin/sh -c 'until mountpoint -q %h/OneDrive; do sleep 0.2; done'
+ExecStop=-/usr/bin/fusermount3 -u %h/OneDrive
 Restart=on-failure
+RestartSec=10
 
 [Install]
 WantedBy=default.target
