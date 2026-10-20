@@ -1,0 +1,11 @@
+{{- /* WSL has no GUI pinentry, so force the curses one there. Everywhere else
+       leave pinentry-program unset and let gpg-agent auto-detect.
+       Hostname is the primary key; the kernel release catches WSL even if the
+       host is renamed to something other than AeblWSL. */ -}}
+enable-ssh-support
+{{- if or (eq .chezmoi.hostname "AeblWSL") (contains "microsoft" .chezmoi.kernel.osrelease) }}
+pinentry-program /usr/bin/pinentry-curses
+{{- else }}
+# pinentry-program intentionally unset: gpg-agent picks the GUI pinentry
+{{- end }}
+allow-loopback-pinentry

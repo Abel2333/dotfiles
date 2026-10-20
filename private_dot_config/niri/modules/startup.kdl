@@ -3,8 +3,11 @@ spawn-at-startup "wl-clip-persist" "--clipboard" "regular"
 spawn-at-startup "wl-paste" "-t" "text" "--watch" "clipman" "store" "--no-persist"
 
 // Set wallpaper
-spawn-at-startup "awww-daemon"
-spawn-at-startup "awww" "img" "~/Pictures/Wallpaper/wallhaven-paper.png"
+// spawn-at-startup is exec'd directly (no shell), so ~ and $HOME are not
+// expanded there; the daemon start, readiness poll and image set all run in
+// one sh -c. awww-daemon has no readiness notification, so poll awww query
+// (exit 0 only once the daemon socket accepts commands).
+spawn-at-startup "/bin/sh" "-c" "awww-daemon & n=0; until awww query >/dev/null 2>&1; do n=$((n+1)); [ \"$n\" -gt 50 ] && break; sleep 0.1; done; awww img \"$HOME/Pictures/Wallpaper/wallhaven-paper.png\""
 
 spawn-at-startup "waybar"
 

@@ -5,13 +5,10 @@ include current-theme.conf
 #
 
 # font
-{{- if eq .chezmoi.hostname "lite-power" }}
-font_size           15
-{{- else if eq .chezmoi.hostname "forumtux" }}
-font_size           20
-{{- else if eq .chezmoi.hostname "zhanzimo10"}}
-font_size           22
-{{- end }}
+{{ $fontSize := 20 -}}
+{{ if eq .chezmoi.hostname "lite-power" }}{{ $fontSize = 15 }}{{ end -}}
+{{ if eq .chezmoi.hostname "zhanzimo10" }}{{ $fontSize = 22 }}{{ end -}}
+font_size           {{ $fontSize }}
 font_family         FiraCode Nerd Font
 bold_font           FiraCode Nerd Font Bold
 italic_font         Maple Mono NF Italic
