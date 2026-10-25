@@ -208,14 +208,22 @@ does not need to load `delegated-delivery` merely to use that workflow.
 - Start the two reviewers in parallel when the budget calls for two. Wait for both,
   then deduplicate and adjudicate findings once before remediation.
 - Ask reviewers to use `bounded-code-review` with an explicit review mode.
-- Retain returned job IDs and observe with `wait` or `wait_many`. The wait default
-  is 300 seconds for every role; finite nonnegative explicit `waitSeconds` values
-  are honored, including 0 for a snapshot. Inactivity independently defaults to
-  600 seconds; explicit `stallSeconds` values are honored and 0 disables it.
-  Approval, new receipt progress and newly terminal/error transitions return promptly. Each
-  wait establishes a fresh receipt baseline. An initially
-  terminal subset does not repeatedly wake `wait_many` while another job runs.
-  Observation expiry or cancellation never stops a child.
+- In persistent TUI/RPC sessions, omit `waitSeconds` and issue one standalone
+  `wait` or `wait_many` call when independent work is finished. A successful
+  registration parks inference; runtime UI updates do not wake the model.
+  Completion/failure, approval, changed receipts, or inactivity wake it with
+  bounded evidence. Use one `wait_many` for two jobs; mixed tool batches do not
+  register background observation. All-terminal selections return immediately.
+- Explicit finite nonnegative `waitSeconds`, including 0, retain bounded waits;
+  JSON/print one-shot sessions use that fallback when omitted. Inactivity defaults
+  to 600 seconds and `stallSeconds: 0` disables it. Do not poll or read running
+  results merely to narrate progress. UI status is the progress channel.
+- User input, a later model turn, or `/agent-wait cancel` supersedes observation
+  without stopping the child. `/agent-wait status` shows the observation. Eligible
+  current-branch registrations recover after reload, tree navigation, and forks;
+  cancelled or consumed registrations do not. Unchanged reported events do not
+  self-wake. Completed output is delivered once per active branch; use explicit
+  `result` with `view=full` for diagnostics, truncated results, or deliberate rereads.
 - Do not ask a delegate to invoke another agent.
 
 ## Review And Remediation

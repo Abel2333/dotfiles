@@ -3,8 +3,10 @@ import test from "node:test";
 import {
   RESULT_ACTIVITY_PREVIEW_CAP,
   RESULT_SUMMARY_OUTPUT_CAP,
+  formatAutomaticCompletedResult,
   formatCompactSnapshot,
   formatCompactSnapshots,
+  formatObservationResult,
   formatResultContent,
   formatStatsSummary,
   formatUsage,
@@ -41,8 +43,88 @@ function snapshot(overrides = {}) {
     },
     elapsedMs: 65_000,
     pendingApprovals: overrides.pendingApprovals,
+    execution: overrides.execution,
+    interruption: overrides.interruption,
+    messaging: overrides.messaging,
   };
 }
+
+test("ordinary deadline observations stay minimal while actionable states retain detail", () => {
+  const running = snapshot({
+    job: { interruptCapability: 1 },
+    execution: { state: "live" },
+    live: {
+      activity: "tool: bash private activity",
+      partialAssistantOutput: "private assistant prose",
+    },
+  });
+  const deadline = formatObservationResult([running], {
+    reason: "deadline",
+    stalledJobIds: [],
+    pendingApprovalJobIds: [],
+  });
+  assert.equal(deadline, "job=job-12345678 agent=reviewer state=running");
+  assert.doesNotMatch(deadline, /usage=|activity=|wait again|private/);
+  const mixed = formatObservationResult([
+    snapshot({ job: { state: "completed" } }), running,
+  ], { reason: "deadline" });
+  assert.doesNotMatch(mixed, /usage=|activity=|wait again|request result/);
+
+  const approval = formatObservationResult([
+    snapshot({ pendingApprovals: [{ id: "approval-1", ruleName: "write-rule" }] }),
+  ], {
+    reason: "pending-approval",
+    stalledJobIds: [],
+    pendingApprovalJobIds: ["job-12345678"],
+  });
+  assert.match(approval, /approval=approval-1\(write-rule\)/);
+  assert.match(approval, /authorize jobId=job-12345678/);
+});
+
+test("default running results withhold assistant output and activity until full diagnostics", () => {
+  const running = {
+    ...snapshot({ live: { partialAssistantOutput: "private assistant prose" } }),
+    nextCursor: 9,
+    activities: [{ seq: 9, type: "assistant_message", summary: "private activity log" }],
+  };
+  const summary = formatResultContent(running, "private assistant prose", "summary");
+  const full = formatResultContent(running, "private assistant prose", "full");
+
+  assert.match(summary, /^job=job-12345678 agent=reviewer state=running/m);
+  assert.match(summary, /view=full/);
+  assert.doesNotMatch(summary, /private assistant prose|activity cursor|recent activity|usage=/);
+  assert.match(full, /private assistant prose/);
+  assert.match(full, /activity cursor: 9/);
+  assert.match(full, /private activity log/);
+});
+
+test("running summaries preserve actionable control state without progress logs", () => {
+  const cases = [
+    [{ pendingApprovals: [{ id: "approval-1", ruleName: "write-rule" }] }, /authorize jobId=job-12345678 requestId=approval-1/],
+    [{ job: { interruptCapability: 1 }, execution: { state: "live" }, interruption: { state: "unconfirmed" } }, /interrupt=unconfirmed.*retain protection.*explicit abort/],
+    [{ job: { interruptCapability: 1 }, execution: { state: "unverified" } }, /execution=unverified.*retain protection/],
+  ];
+  for (const [overrides, action] of cases) {
+    const value = snapshot(overrides);
+    const summary = formatResultContent(value, "private assistant prose", "summary");
+    assert.match(summary, action);
+    assert.doesNotMatch(summary, /private|usage=|activity=|activity cursor|recent activity/);
+    assert.match(formatObservationResult([value], { reason: "deadline" }), action);
+  }
+});
+
+test("automatic completed output stays bounded and points to full diagnostics", () => {
+  const completed = snapshot({ job: { state: "completed" } });
+  const output = `HEAD-${"x".repeat(12_000)}-TAIL`;
+  const rendered = formatAutomaticCompletedResult(completed, output);
+
+  assert.match(rendered, /Completed result for job=job-12345678/);
+  assert.match(rendered, /HEAD-/);
+  assert.match(rendered, /-TAIL/);
+  assert.match(rendered, /Output preview is truncated/);
+  assert.match(rendered, /action=result jobId=job-12345678 view=full/);
+  assert.ok(Buffer.byteLength(rendered, "utf8") < RESULT_SUMMARY_OUTPUT_CAP + 500);
+});
 
 test("compact receipts stay bounded while full results preserve all old failures without private fields", () => {
   const result = { ...snapshot(), messaging: { admission: "open", revision: 32,

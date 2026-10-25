@@ -158,20 +158,56 @@ environment verify RPC process ownership even when Pi rewrites its process title
 All answering UI requests are cancelled; notifications grant no authority.
 `subagent_send` is excluded and guarded in every child.
 
-Status and result include bounded receipt summaries without bodies. Compact
-lines show totals, failed/unknown counts and the newest two receipt IDs; use
-`subagent` with `action: "result", view: "full"` for all retained public receipts,
-including older failures. Explicit status detail also retains all receipts.
-An invalid, missing or unsafe RPC mailbox appears as messaging metadata
+Status includes bounded receipt summaries without bodies. Default `result` output for queued or
+running jobs contains minimal state and any actionable approval or stop information;
+it deliberately omits assistant prose and activity. Use `subagent` with
+`action: "result", view: "full"` for bounded current
+output, the activity cursor, and retained public receipts, including older failures.
+Explicit status detail also retains all receipts. An invalid, missing or unsafe RPC
+mailbox appears as messaging metadata
 `unavailable`; retained job status/output and goal audits remain readable, while
 new sends fail closed. Unavailable metadata contains no raw parse errors or
 message bodies and does not repeatedly wake a wait.
 
-`wait` and `wait_many` wake for message or interruption receipt progress newer than their own initial baseline,
-including ACK or failed/unknown outcomes. Repeating a wait does not repeatedly
-wake for the same receipt. Existing terminal, approval and cancellation behavior
-and 300/600-second defaults remain intact. There is no generic RPC passthrough,
-team platform, writable-role messaging or long-lived idle worker.
+`wait` and `wait_many` in persistent TUI and RPC sessions have two contracts. Omit
+`waitSeconds` for an event-driven wait: the successful tool result records a bounded
+branch-local registration and terminates the current tool-only continuation. A small
+background observer updates only UI status and wakes the parent once for a terminal
+state, pending approval, changed message/interruption receipt, or inactivity. It never
+wakes for ordinary elapsed time or progress alone. The wake is a bounded typed custom
+message, not a user or tool result, and its persisted receipt is the delivery evidence.
+
+Pass any explicit finite `waitSeconds`, including `0`, to keep the legacy bounded
+blocking observation contract. JSON and print one-shot sessions also retain that
+contract when `waitSeconds` is omitted because they cannot rely on an idle observer.
+`stallSeconds` independently defaults to 600 seconds; `0` disables inactivity.
+Neither observation cancellation nor expiry aborts a child. Do not use short waits to
+narrate progress; the UI status is the progress channel.
+
+A later user input or model turn supersedes a parked registration and it is not revived
+on a later idle transition. `/agent-wait status` shows the current observation and
+`/agent-wait cancel` cancels only the observation; it does not signal, interrupt, or
+abort the child, and Escape keeps its normal Pi meaning. Successful retained
+registrations are reconstructed for the active branch after session start, reload, or
+tree navigation, including a fresh fork with valid inherited history. Recovery is
+intentionally conservative: it accepts one successful standalone `subagent`
+wait/wait_many call and its matching result. Mixed batches, failed/aborted results,
+later tool work, and later user/model activity do not rehydrate. Use one `wait_many`
+for two jobs. A selection whose jobs are all terminal returns immediately instead
+of parking. Old async work is invalidated across session and branch changes.
+Repeated unchanged approval, stall, and
+receipt fingerprints are suppressed across re-registration, while changed actionable
+receipt data remains eligible to wake. Once a notification is submitted, it is not
+resent while persistence is uncertain. After five unsuccessful receipt checks, the
+UI reports that uncertainty; observation remains cancellable without a duplicate
+model wake. Process-crash exactly-once delivery is not guaranteed.
+
+A successful wait automatically includes a bounded completed-job output preview once
+per active branch and identifies `action=result jobId=<id> view=full` for retained
+bounded output and activity when that preview is truncated. This delivery is
+observation only: it neither establishes job ownership nor accepts goal evidence.
+There is no generic RPC passthrough, team platform, writable-role messaging, or
+long-lived idle worker.
 
 ## Completed Follow-Up
 
@@ -649,22 +685,33 @@ or failures.
 
 ## Observation Waits
 
-`wait` and `wait_many` default to 300 seconds for every role. Explicit finite
-nonnegative `waitSeconds` values are honored, including `0` for an immediate
-snapshot. `stallSeconds` independently defaults to 600 seconds for every role;
-explicit finite nonnegative values are honored and `0` disables inactivity return.
-Neither observation expiry nor cancellation aborts a child.
+`wait` and `wait_many` use event-driven observation in persistent TUI and RPC
+sessions when `waitSeconds` is omitted. The successful tool result terminates the
+current tool-only continuation and records a branch-local registration; completion,
+failure, approval, changed message/interruption receipt, and inactivity can wake one
+later turn. Progress and ordinary deadline boundaries do not wake the model. Explicit
+finite `waitSeconds`, including `0`, retain the legacy blocking contract, as do JSON
+and print one-shot sessions. `stallSeconds` independently defaults to 600 seconds and
+`0` disables inactivity.
 
-Approval requests, new receipt progress and terminal states return promptly. `wait_many` returns when
-a selected job newly completes, fails, aborts, or becomes orphaned, even while
-another job is running. A terminal subset already present at the start of a
-new observation does not repeatedly wake it; all-terminal snapshots still return
-immediately. The existing shared refresh loop performs observation without a
-persistent messaging service or child execution timeout.
+The observer shows non-context UI status. Its typed bounded custom wake receipt is the
+durable delivery record, so a completed preview remains deduplicated across reload and
+branches. User input, a later model turn, explicit `/agent-wait cancel`, cancellation,
+or lifecycle replacement disarms the observation without affecting the child. Use
+`/agent-wait status` to inspect it. Reload, tree navigation, and fresh forks reconstruct
+eligible current-branch registrations only; sibling-only state is not imported.
+Unchanged approval, stall, and receipt fingerprints are suppressed across a renewed
+wait, but new actionable receipt data is preserved. Escape is not repurposed.
 
 ## Verification
 
-Run these source-path checks without live provider calls:
+Run the focused observation checks without live provider calls:
+
+```nu
+with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/delivery-receipts.test.mjs dot_pi/agent/extensions/multi-agent/test/presentation.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-policy.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-observer.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-lifecycle.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-loop.test.mjs dot_pi/agent/extensions/multi-agent/test/runtime.test.mjs dot_pi/agent/extensions/multi-agent/test/goal-integration.test.mjs }
+```
+
+Other source-path checks:
 
 ```nu
 with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/resume.test.mjs dot_pi/agent/extensions/multi-agent/test/resume-history.test.mjs dot_pi/agent/extensions/multi-agent/test/resume-workspace.test.mjs dot_pi/agent/extensions/multi-agent/test/resume-rpc.test.mjs }

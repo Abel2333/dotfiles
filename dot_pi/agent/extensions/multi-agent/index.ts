@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringEnum, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
@@ -79,8 +80,21 @@ import { assertResumeLaunchLeases } from "./resume";
 import { borrowResumeWorkspace } from "./resume-workspace";
 import { truncateUtf8 } from "./limits.mjs";
 import {
+  deliveredCompletedJobIds,
+  deliveredWaitWakeFingerprints,
+  WAIT_WAKE_CUSTOM_TYPE,
+} from "./delivery-receipts.mjs";
+import {
+  createWaitBaseline,
+  formatWaitWake,
+  WaitObservationController,
+  WAIT_REGISTRATION_VERSION,
+} from "./wait-observer.mjs";
+import {
+  formatAutomaticCompletedResult,
   formatCompactSnapshots,
   formatMessagingDetail,
+  formatObservationResult,
   formatResultContent,
   formatStatsSummary,
 } from "./presentation.mjs";
@@ -97,7 +111,7 @@ import {
   METRICS_MAX_LIMIT,
 } from "./metrics.mjs";
 import { assertImplementerTaskSafe } from "./task-policy.mjs";
-import { normalizeWaitJobIds } from "./wait-policy.mjs";
+import { DEFAULT_STALL_SECONDS, normalizeWaitJobIds } from "./wait-policy.mjs";
 import { resolveRoutedModel } from "./routing.mjs";
 import { truncateOutput } from "./runner";
 import {
@@ -122,6 +136,7 @@ import type {
   SubagentDetails,
   SubagentJobRecord,
   ThinkingLevel,
+  WaitRegistration,
   WorkspaceMode,
   WorkspaceRecord,
 } from "./types";
@@ -226,7 +241,7 @@ const GoalBindingSchema = Type.Object({
 }, { additionalProperties: false });
 const ResultViewSchema = StringEnum(["summary", "full"] as const, {
   description:
-    "Result content view. summary is compact by default; full returns the existing bounded output.",
+    "Result content view. Default summary withholds running progress; full explicitly retrieves diagnostic output and incremental activity.",
 });
 const MetricsParams = Type.Object({
   jobId: Type.Optional(
@@ -360,7 +375,7 @@ const SubagentParams = Type.Object({
     Type.Number({
       minimum: 0,
       description:
-        "Observation window in seconds, default 300 for every role. Explicit finite nonnegative values are honored; 0 returns a snapshot. Expiry or cancellation never terminates a child. Completion, failure, pending approval, or inactivity can return early.",
+        "Observation window in seconds. Omit for event-driven waits in persistent TUI/RPC sessions; JSON/print one-shot sessions use the 300-second blocking fallback. Explicit finite nonnegative values are honored; 0 returns a snapshot. Do not use short polling to narrate progress. Expiry or cancellation never terminates a child. Completion, failure, pending approval, or inactivity can return early.",
     }),
   ),
   stallSeconds: Type.Optional(
@@ -645,6 +660,157 @@ function observationDetails(
     waitSeconds: observation.waitSeconds,
     stallSeconds: observation.stallSeconds,
   };
+}
+
+function waitRegistrationFromDetails(value: unknown): WaitRegistration | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const registration = (value as { waitRegistration?: unknown }).waitRegistration;
+  if (!registration || typeof registration !== "object") return undefined;
+  const candidate = registration as Partial<WaitRegistration>;
+  const baseline = candidate.baseline;
+  if (
+    candidate.version !== WAIT_REGISTRATION_VERSION ||
+    typeof candidate.token !== "string" ||
+    !candidate.token ||
+    typeof candidate.toolCallId !== "string" ||
+    !candidate.toolCallId ||
+    !Array.isArray(candidate.jobIds) ||
+    candidate.jobIds.length < 1 ||
+    candidate.jobIds.length > MAX_PARALLEL ||
+    candidate.jobIds.some((id) => typeof id !== "string" || !id) ||
+    typeof candidate.stallSeconds !== "number" ||
+    !Number.isFinite(candidate.stallSeconds) ||
+    candidate.stallSeconds < 0 ||
+    !baseline || typeof baseline !== "object" ||
+    typeof baseline.terminal !== "string" ||
+    typeof baseline.approval !== "string" ||
+    !Array.isArray(baseline.receipts) ||
+    baseline.receipts.length > MAX_PARALLEL ||
+    baseline.receipts.some((item) =>
+      !item || typeof item.jobId !== "string" ||
+      !/^[0-9a-f]{64}$/i.test(String(item.fingerprint ?? "")),
+    )
+  ) return undefined;
+  return {
+    version: 1,
+    token: candidate.token,
+    toolCallId: candidate.toolCallId,
+    jobIds: [...new Set(candidate.jobIds)],
+    stallSeconds: candidate.stallSeconds,
+    baseline: {
+      terminal: baseline.terminal,
+      approval: baseline.approval,
+      receipts: baseline.receipts.map((item) => ({ jobId: item.jobId, fingerprint: item.fingerprint })),
+    },
+  };
+}
+
+function isStandaloneWaitBatch(
+  entries: any[],
+  resultIndex: number,
+  registration: WaitRegistration,
+): boolean {
+  let assistantIndex = -1;
+  for (let index = resultIndex - 1; index >= 0; index -= 1) {
+    if (entries[index]?.message?.role === "assistant") {
+      assistantIndex = index;
+      break;
+    }
+  }
+  if (assistantIndex < 0) return false;
+  const assistant = entries[assistantIndex]?.message;
+  if (assistant.stopReason === "error" || assistant.stopReason === "aborted") return false;
+  const calls = assistant.content
+    ?.filter((part: any) => part?.type === "toolCall") ?? [];
+  if (calls.length !== 1 || calls[0].id !== registration.toolCallId) return false;
+  if (calls.some((call: any) =>
+    call?.name !== "subagent" ||
+    !["wait", "wait_many"].includes(call?.arguments?.action),
+  )) return false;
+  const results = entries.slice(assistantIndex + 1, resultIndex + 1)
+    .filter((entry: any) => entry?.message?.role === "toolResult");
+  return calls.every((call: any) => results.some((entry: any) =>
+    entry.message.toolCallId === call.id &&
+    entry.message.toolName === "subagent" &&
+    entry.message.isError !== true &&
+    ["wait", "wait_many"].includes(entry.message.details?.action),
+  ));
+}
+
+function recoverWaitRegistration(branch: unknown[]): WaitRegistration | undefined {
+  const entries = Array.isArray(branch) ? branch as any[] : [];
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    const message = entry?.message;
+    if (
+      message?.role === "toolResult" &&
+      message.toolName === "subagent" &&
+      message.isError !== true &&
+      ["wait", "wait_many"].includes(message.details?.action)
+    ) {
+      const registration = waitRegistrationFromDetails(message.details);
+      if (!registration || message.toolCallId !== registration.toolCallId ||
+          !isStandaloneWaitBatch(entries, index, registration)) continue;
+      const later = entries.slice(index + 1);
+      const superseded = later.some((candidate: any) =>
+        candidate?.message?.role === "user" ||
+        candidate?.message?.role === "assistant" ||
+        candidate?.message?.role === "toolResult",
+      );
+      const cancelled = later.some((candidate: any) =>
+        (candidate?.type === "custom" &&
+          candidate.customType === "multi-agent-wait" &&
+          candidate.data?.action === "cancel" &&
+          candidate.data?.token === registration.token) ||
+        (candidate?.type === "custom_message" &&
+          candidate.customType === WAIT_WAKE_CUSTOM_TYPE &&
+          candidate.details?.token === registration.token),
+      );
+      return superseded || cancelled ? undefined : registration;
+    }
+  }
+  return undefined;
+}
+
+function hasWaitWakeReceipt(branch: unknown[], token: string, fingerprint: string): boolean {
+  return (Array.isArray(branch) ? branch : []).some((entry: any) =>
+    entry?.type === "custom_message" &&
+    entry.customType === WAIT_WAKE_CUSTOM_TYPE &&
+    entry.details?.token === token &&
+    entry.details?.fingerprint === fingerprint,
+  );
+}
+
+async function completedResultDeliveries(
+  snapshots: JobSnapshot[],
+  branch: unknown[],
+): Promise<Array<{ jobId: string; text: string }>> {
+  const delivered = deliveredCompletedJobIds(branch);
+  const results: Array<{ jobId: string; text: string }> = [];
+  for (const snapshot of snapshots) {
+    if (snapshot.job.state !== "completed" || delivered.has(snapshot.job.id)) {
+      continue;
+    }
+    const result = await getJobResult(snapshot.job.id);
+    if (result.job.state !== "completed") continue;
+    const output = result.finalOutput || result.live.latestCompletedOutput || "";
+    results.push({
+      jobId: result.job.id,
+      text: formatAutomaticCompletedResult(result, truncateOutput(output)),
+    });
+  }
+  return results;
+}
+
+function isRelatedGoalResult(
+  state: GoalState | undefined,
+  snapshot: JobSnapshot,
+): boolean {
+  return Boolean(
+    state &&
+      (snapshot.job.goalBinding?.goalId === state.goalId ||
+        state.relatedJobs.some((job) => job.jobId === snapshot.job.id)),
+  );
 }
 
 function requireJobId(params: SubagentParamsType): string {
@@ -1183,17 +1349,27 @@ type StartupDependencies = {
   cleanupWorkspace: typeof cleanupWorkspace;
 };
 
+type WaitObserverOverrides = {
+  now?: () => number;
+  schedule?: (callback: () => unknown, delay: number) => unknown;
+  cancelSchedule?: (timer: unknown) => void;
+  snapshots?: (jobIds: string[]) => Promise<JobSnapshot[]>;
+  deliveries?: typeof completedResultDeliveries;
+};
+
 /**
  * Register the multi-agent lifecycle, fixed startup, goal, and metrics tools.
  *
  * @param pi Pi extension API receiving registrations and event handlers.
  * @param startupOverrides Optional injected startup operations used only by deterministic offline fixtures.
+ * @param waitObserverOverrides Optional observation IO and scheduler boundaries for deterministic offline fixtures.
  * @returns Nothing; registration occurs through `pi`.
  * @throws Startup handlers surface validation, workspace, lease, and launch errors to Pi.
  */
 export function createMultiAgent(
   pi: ExtensionAPI,
   startupOverrides: Partial<StartupDependencies> = {},
+  waitObserverOverrides: WaitObserverOverrides = {},
 ) {
   const startup: StartupDependencies = {
     findAgent,
@@ -1219,6 +1395,150 @@ export function createMultiAgent(
   let goalBranchGeneration = 0;
   let goalBranchToken = "unbound";
   let requestGoalKey: string | undefined;
+  let waitContext: ExtensionContext | undefined;
+  let waitSessionManager: ExtensionContext["sessionManager"] | undefined;
+  let waitGeneration = 0;
+  let waitBranch = "unbound";
+  const readWaitSnapshots = waitObserverOverrides.snapshots ??
+    ((jobIds: string[]) => Promise.all(jobIds.map((id) => getJobSnapshot(id))));
+  const readWaitDeliveries = waitObserverOverrides.deliveries ?? completedResultDeliveries;
+  const waitObserver = new WaitObservationController({
+    ...waitObserverOverrides,
+    snapshot: readWaitSnapshots,
+    current: () => ({
+      current: Boolean(waitContext && waitSessionManager === waitContext.sessionManager),
+      generation: waitGeneration,
+      branch: waitBranch,
+    }),
+    update: (snapshots: JobSnapshot[]) => {
+      if (waitContext?.mode === "tui" || waitContext?.mode === "rpc") {
+        waitContext.ui.setStatus("agent-wait", `Observing ${snapshots.map((snapshot) => `${snapshot.job.id}:${snapshot.job.state}`).join(", ")}`);
+      }
+    },
+    onWake: async ({ registration, snapshots, reason, fingerprint, identity }: any) => {
+      const ctx = waitContext;
+      if (!ctx) return "deferred";
+      let deliveries: Array<{ jobId: string; text: string }>;
+      try {
+        deliveries = await readWaitDeliveries(snapshots, ctx.sessionManager.getBranch());
+      } catch (error) {
+        if (waitContext === ctx && waitGeneration === identity.generation && waitBranch === identity.branch) {
+          ctx.ui.notify(`Subagent wait output is unavailable: ${error instanceof Error ? error.message : String(error)}`, "warning");
+        }
+        return "deferred";
+      }
+      const current = () =>
+        waitContext === ctx &&
+        waitSessionManager === ctx.sessionManager &&
+        waitGeneration === identity.generation &&
+        waitBranch === identity.branch &&
+        ctx.isIdle() &&
+        !ctx.hasPendingMessages();
+      if (!current()) return "deferred";
+      const currentGoal = readGoalState();
+      for (const delivery of deliveries) {
+        const snapshot = snapshots.find((candidate: JobSnapshot) => candidate.job.id === delivery.jobId);
+        if (snapshot && isRelatedGoalResult(currentGoal, snapshot)) {
+          scheduleGoalReminder(currentGoal, "related terminal result delivered");
+        }
+      }
+      // No await may separate this final eligibility check from sendMessage.
+      if (!current()) return "deferred";
+      const observation = {
+        reason,
+        stalledJobIds: reason === "stall" ? snapshots.map((snapshot: JobSnapshot) => snapshot.job.id) : [],
+        pendingApprovalJobIds: reason === "pending-approval"
+          ? snapshots.filter((snapshot: JobSnapshot) => snapshot.pendingApprovals?.length).map((snapshot: JobSnapshot) => snapshot.job.id)
+          : [],
+        waitSeconds: 0,
+        stallSeconds: registration.stallSeconds,
+      };
+      pi.sendMessage({
+        customType: WAIT_WAKE_CUSTOM_TYPE,
+        content: formatWaitWake(
+          reason,
+          snapshots,
+          [
+            formatObservationResult(snapshots, observation),
+            ...deliveries.map((delivery) => delivery.text),
+          ].join("\n\n"),
+        ),
+        display: true,
+        details: {
+          token: registration.token,
+          fingerprint,
+          reason,
+          jobIds: registration.jobIds,
+          deliveredCompletedJobIds: deliveries.map((delivery) => delivery.jobId),
+        },
+      }, { triggerTurn: true });
+      return hasWaitWakeReceipt(ctx.sessionManager.getBranch(), registration.token, fingerprint)
+        ? "confirmed"
+        : "submitted";
+    },
+    confirmSubmission: ({ registration, submitted }: any) => {
+      const branch = waitContext?.sessionManager.getBranch() ?? [];
+      return [...submitted.keys()].every((fingerprint) =>
+        hasWaitWakeReceipt(branch, registration.token, fingerprint),
+      );
+    },
+    onNoAck: (registration: WaitRegistration) => {
+      waitContext?.ui.notify(
+        `Subagent wait notification for ${registration.jobIds.join(", ")} was submitted but is not yet persisted; it will not be resent.`,
+        "warning",
+      );
+    },
+    onError: (error: unknown) => {
+      waitContext?.ui.notify(
+        `Subagent wait observation failed: ${error instanceof Error ? error.message : String(error)}`,
+        "warning",
+      );
+    },
+  });
+  const bindWaitSession = (ctx: ExtensionContext, reset = false) => {
+    const changed = waitSessionManager !== ctx.sessionManager;
+    waitContext = ctx;
+    waitSessionManager = ctx.sessionManager;
+    if (reset || changed || waitBranch === "unbound") {
+      waitGeneration += 1;
+      waitBranch = `${ctx.sessionManager.getSessionId?.() ?? "unknown-session"}:${waitGeneration}`;
+    }
+  };
+  const invalidateWait = (ctx?: ExtensionContext, reason?: string) => {
+    const pending = waitObserver.status();
+    if (reason && pending) {
+      pi.appendEntry("multi-agent-wait", { action: "cancel", token: pending.token, reason });
+    }
+    if (ctx) bindWaitSession(ctx, true);
+    else waitGeneration += 1;
+    waitObserver.cancel();
+    waitContext?.ui.setStatus("agent-wait", undefined);
+  };
+  const recoverWait = (ctx: ExtensionContext, reset = false) => {
+    bindWaitSession(ctx, reset);
+    if (ctx.mode !== "tui" && ctx.mode !== "rpc") return;
+    const branch = ctx.sessionManager.getBranch();
+    const registration = recoverWaitRegistration(branch);
+    if (!registration) return;
+    waitObserver.restore(registration, deliveredWaitWakeFingerprints(branch));
+  };
+  const activatePersistedWait = (ctx: ExtensionContext) => {
+    bindWaitSession(ctx);
+    const pending = waitObserver.status();
+    if (!pending) return;
+    const registration = recoverWaitRegistration(ctx.sessionManager.getBranch());
+    if (
+      !registration ||
+      registration.token !== pending.token ||
+      registration.toolCallId !== pending.registration.toolCallId ||
+      ctx.hasPendingMessages() ||
+      !ctx.isIdle()
+    ) {
+      invalidateWait();
+      return;
+    }
+    waitObserver.activate();
+  };
   const goalStore = new BranchGoalStore({
     getBranch: () => goalSessionManager?.getBranch() ?? [],
     getSessionId: () => goalSessionManager?.getSessionId?.() ?? "",
@@ -1276,21 +1596,27 @@ export function createMultiAgent(
 
   pi.on("session_start", (_event, ctx) => {
     armGoalRecovery(ctx, true, "session recovery");
+    recoverWait(ctx, true);
   });
   pi.on("session_before_switch", (_event, ctx) => {
     invalidateGoalBranch(ctx);
+    invalidateWait(ctx);
   });
   pi.on("session_before_fork", (_event, ctx) => {
     invalidateGoalBranch(ctx);
+    invalidateWait(ctx);
   });
   pi.on("session_before_tree", (_event, ctx) => {
     invalidateGoalBranch(ctx);
+    invalidateWait(ctx);
   });
   pi.on("session_shutdown", (_event, ctx) => {
     invalidateGoalBranch(ctx);
+    invalidateWait(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
     armGoalRecovery(ctx, true, "branch recovery");
+    recoverWait(ctx, true);
   });
   pi.on("session_compact", (_event, ctx) => {
     armGoalRecovery(ctx, false, "compaction recovery");
@@ -1343,6 +1669,24 @@ export function createMultiAgent(
       goalReminders.abandonPreparedRequest(goalBranchToken, state);
     }
     requestGoalKey = undefined;
+  });
+
+  pi.on("agent_settled", (event, ctx) => {
+    if (event.aborted) {
+      invalidateWait(ctx, "aborted run");
+      return;
+    }
+    // Sending from this event is deferred by Pi; activation first proves the
+    // registration is a successful current-branch receipt, then schedules work.
+    activatePersistedWait(ctx);
+  });
+  pi.on("turn_start", (_event, ctx) => {
+    invalidateWait(ctx, "later model turn");
+  });
+  pi.on("input", (event, ctx) => {
+    if (!/^\/agent-wait\s+(?:status|cancel)\s*$/.test(event.text.trim())) {
+      invalidateWait(ctx, "user input");
+    }
   });
 
   // A cleaned or removed job must not lock the parent, while a failed lookup
@@ -1908,7 +2252,7 @@ export function createMultiAgent(
         ? ["", "Goal association notes:", ...notes.map((note) => `- ${note}`)]
         : []),
       "",
-      "Observe with subagent action=wait (default 300 seconds for every role), wait_many, status, or result.",
+      "Observe with subagent action=wait or wait_many without waitSeconds for normal waits; use explicit windows only for diagnostics.",
     ].join("\n");
     return {
       content: [{ type: "text" as const, text }],
@@ -2201,7 +2545,7 @@ export function createMultiAgent(
       "Use subagent_start, subagent_start_many, subagent_start_bound, or subagent_start_many_bound for fresh tasks with an explicit model. For an owned completed scout/research, reviewer/research or implementer/project source, use the single-task subagent_followup for unbound work or subagent_followup_bound with a fresh current goalBinding. Follow-up inherits the frozen role, exact model, thinking and workspace and repeats task authorization.",
       "For a confirmed interrupted source with retained current-branch launch ownership and verified stopped execution, use subagent_resume for an unbound source or subagent_resume_bound with a fresh current goalBinding. Resume tools inherit the verified frozen source model, thinking and workspace.",
       "Use status, wait, wait_many, result, abort, list, authorize, or stats to inspect and control retained jobs.",
-      "wait defaults to 300 seconds for every role, returns early for terminal transitions, authorization, inactivity, or deadline, and never terminates a child.",
+      "In persistent TUI/RPC sessions, wait with omitted waitSeconds parks a standalone tool continuation until an event. Explicit waitSeconds and one-shot sessions retain bounded waiting (default 300 seconds). Observation never terminates a child. Completed output is automatically delivered once per active branch. Default running results withhold progress; use result/full only for deliberate diagnostics or rereads.",
       "Default list shows every active job and the five newest finished jobs; history and filters use pages of 20 (limit and offset supported).",
     ].join(" "),
     promptSnippet:
@@ -2216,8 +2560,8 @@ export function createMultiAgent(
       "Parent read/search/static inspection remains available during delegation through the independent security gate. Active or pending shared workspace writers and reviewers exclude parent writes and executable checks; safe Markdown plans remain readable and writable. Unknown pending starts fail closed for effects. Terminal execution releases workflow locks, including failed history; actual process ownership and leases remain protected. /agent-mode direct is an intentional user override. Adjudicate findings before any approved remediation. Implementers self-test; reviewers remain static/read-only and identify gaps. The parent independently executes key final acceptance checks on the final working tree, including uncommitted changes, after active writer/reviewer conflicts clear. Child logs are evidence, not parent execution. Unrun required checks remain explicit gaps; avoid redundant full-suite loops without changes or failures. Plans own design, scope, acceptance, key decisions, and approval; runtime records own jobs, status, and accepted evidence. Reference runtime records at meaningful checkpoints without mirroring each job, status, or counter. Goal use remains conditional.",
       "Post-result exploration receives at most one advisory per user turn after four successful inspection results; it is not a hard limit. Denied calls do not consume the advisory budget.",
       "When wait or status reports a pending approval, use subagent action=authorize for that job; the tool itself asks the user and records a one-shot decision.",
-      "After a dedicated startup tool returns, retain the returned job ID. waitSeconds defaults to 300 for all roles; every finite nonnegative explicit value is honored, including 0 for a snapshot. stallSeconds independently defaults to 600; explicit nonnegative values are honored and 0 disables inactivity return.",
-      "Use action=wait_many with one or two retained job IDs to wake for new receipt progress, a newly terminal/failed job, pending approval, or inactivity. Each observation establishes its own receipt baseline. An already-terminal initial subset does not repeatedly wake the next wait. Use action=result with view=full only when the compact output summary is insufficient.",
+      "For persistent TUI/RPC waits, omit waitSeconds to park the tool-only continuation until an event-driven wake. Explicit finite nonnegative values, including 0, retain bounded waits; JSON/print one-shot sessions use that fallback when omitted. stallSeconds independently defaults to 600, and 0 disables inactivity. Do not use short waits to narrate progress; follow UI status instead.",
+      "Use action=wait_many with one or two retained job IDs to park until a terminal/error, pending approval, changed receipt, or inactivity wake. Explicit finite waits retain the legacy baseline behavior. A completed result is automatically delivered once per active branch as a bounded preview; use action=result with view=full for deliberate diagnostics or rereads.",
       "Use subagent_send for supplemental messages to an owned running RPC scout/research job. Supply only jobId, messageId and message. Stable IDs make identical retries observations, including after close. Accepted means durable admission; delivered means exact user-message correlation; processed means a successful subsequent runtime turn, not semantic obedience. Failed/unknown outcomes retain last-confirmed progress. Do not replay uncertain messages. Bound sends require the current frozen goal revision and never accept evidence.",
       "Use action=stats to inspect unique child usage from this active parent branch. It is separate from footer accounting.",
       "Use subagent action=abort only after inspecting the job and deciding it should be stopped; cancelling a wait does not stop the child.",
@@ -2227,10 +2571,68 @@ export function createMultiAgent(
     parameters: SubagentParams,
     prepareArguments: prepareSubagentArguments,
 
-    async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
+    async execute(toolCallId, rawParams, signal, onUpdate, ctx) {
       const params = rawParams as SubagentParamsType;
       const action = params.action;
       bindGoalSession(ctx);
+      bindWaitSession(ctx);
+
+      const normalPersistentWait =
+        (action === "wait" || action === "wait_many") &&
+        params.waitSeconds === undefined &&
+        (ctx.mode === "tui" || ctx.mode === "rpc");
+      if (normalPersistentWait) {
+        const capturedManager = ctx.sessionManager;
+        const capturedSessionId = capturedManager.getSessionId?.();
+        const capturedGeneration = waitGeneration;
+        const jobIds = action === "wait_many"
+          ? requireJobIds(params)
+          : [requireJobId(params)];
+        const snapshots = await readWaitSnapshots(jobIds);
+        if (
+          signal?.aborted ||
+          waitSessionManager !== capturedManager ||
+          ctx.sessionManager !== capturedManager ||
+          capturedManager.getSessionId?.() !== capturedSessionId ||
+          waitGeneration !== capturedGeneration ||
+          ctx.hasPendingMessages()
+        ) {
+          throw new Error("Wait registration superseded before persistence");
+        }
+        if (snapshots.some((snapshot) => !TERMINAL_JOB_STATES.has(snapshot.job.state))) {
+          const assistant = [...ctx.sessionManager.getBranch()].reverse()
+            .find((entry: any) => entry?.message?.role === "assistant") as any;
+          const calls = assistant?.message?.content?.filter((part: any) => part.type === "toolCall");
+          if (calls && (calls.length !== 1 || calls[0].id !== toolCallId)) {
+            return {
+              content: [{ type: "text" as const, text: "Background wait was not registered in a mixed tool batch. Issue one standalone wait or wait_many when independent work is finished." }],
+              details: details(action, snapshots),
+            };
+          }
+          const canonicalJobIds = snapshots.map((snapshot) => snapshot.job.id);
+          const registration: WaitRegistration = {
+            version: 1,
+            token: randomUUID(),
+            toolCallId,
+            jobIds: canonicalJobIds,
+            stallSeconds: params.stallSeconds ?? DEFAULT_STALL_SECONDS,
+            baseline: createWaitBaseline(snapshots),
+          };
+          // Registration remains inert until agent_settled proves a successful
+          // matching current-branch tool receipt exists.
+          waitObserver.register(registration, deliveredWaitWakeFingerprints(ctx.sessionManager.getBranch()));
+          ctx.ui.setStatus("agent-wait", `Observing ${jobIds.join(", ")}`);
+          return {
+            content: [{
+              type: "text" as const,
+              text: `Waiting registered for ${jobIds.join(", ")}. The current continuation is parked until a child event, approval, receipt change, or inactivity observation wakes it.`,
+            }],
+            details: details(action, snapshots, { waitRegistration: registration }),
+            terminate: true,
+          };
+        }
+        // Completed selections use the immediate result path below, including rereads.
+      }
 
       if (action === "list") {
         const jobs = await listJobSnapshots({
@@ -2297,15 +2699,32 @@ export function createMultiAgent(
             });
           },
         });
+        const deliveries = await completedResultDeliveries(
+          observation.snapshots,
+          ctx.sessionManager.getBranch(),
+        );
+        const currentGoal = readGoalState();
+        for (const delivery of deliveries) {
+          const snapshot = observation.snapshots.find(
+            (candidate) => candidate.job.id === delivery.jobId,
+          );
+          if (snapshot && isRelatedGoalResult(currentGoal, snapshot)) {
+            scheduleGoalReminder(currentGoal, "related terminal result delivered");
+          }
+        }
         return {
           content: [
             {
               type: "text",
-              text: formatCompactSnapshots(observation.snapshots, observation),
+              text: [
+                formatObservationResult(observation.snapshots, observation),
+                ...deliveries.map((delivery) => delivery.text),
+              ].join("\n\n"),
             },
           ],
           details: details("wait_many", observation.snapshots, {
             observation: observationDetails(observation),
+            deliveredCompletedJobIds: deliveries.map((delivery) => delivery.jobId),
           }),
         };
       }
@@ -2359,15 +2778,32 @@ export function createMultiAgent(
             });
           },
         });
+        const deliveries = await completedResultDeliveries(
+          observation.snapshots,
+          ctx.sessionManager.getBranch(),
+        );
+        const currentGoal = readGoalState();
+        for (const delivery of deliveries) {
+          const snapshot = observation.snapshots.find(
+            (candidate) => candidate.job.id === delivery.jobId,
+          );
+          if (snapshot && isRelatedGoalResult(currentGoal, snapshot)) {
+            scheduleGoalReminder(currentGoal, "related terminal result delivered");
+          }
+        }
         return {
           content: [
             {
               type: "text",
-              text: formatCompactSnapshots(observation.snapshots, observation),
+              text: [
+                formatObservationResult(observation.snapshots, observation),
+                ...deliveries.map((delivery) => delivery.text),
+              ].join("\n\n"),
             },
           ],
           details: details("wait", observation.snapshots, {
             observation: observationDetails(observation),
+            deliveredCompletedJobIds: deliveries.map((delivery) => delivery.jobId),
           }),
         };
       }
@@ -2385,15 +2821,17 @@ export function createMultiAgent(
           "(no assistant output yet)";
         const boundedOutput = truncateOutput(output);
         const view = params.view ?? "summary";
+        const diagnosticResult =
+          view === "full" || !["queued", "running"].includes(result.job.state);
         let text = formatResultContent(result, boundedOutput, view);
         const currentGoal = readGoalState();
-        const isRelatedGoalResult = Boolean(
+        const relatedGoalResult = isRelatedGoalResult(currentGoal, result);
+        if (
           currentGoal &&
-            (result.job.goalBinding?.goalId === currentGoal.goalId ||
-              currentGoal.relatedJobs.some((job) => job.jobId === result.job.id)),
-        );
-        if (currentGoal && isRelatedGoalResult) {
-          scheduleGoalReminder(currentGoal, "related result retrieved");
+          relatedGoalResult &&
+          TERMINAL_JOB_STATES.has(result.job.state)
+        ) {
+          scheduleGoalReminder(currentGoal, "related terminal result retrieved");
           text += [
             "",
             "Goal relationship:",
@@ -2452,18 +2890,27 @@ export function createMultiAgent(
             currentTool: boundedCurrentTool,
           },
         };
-        const detailActivities = result.activities
-          .slice(0, 200)
-          .map(({ data: _data, ...event }) => ({
-            ...event,
-            summary: event.summary
-              ? truncateUtf8(event.summary, 512)
-              : undefined,
-          }));
+        const detailActivities = diagnosticResult
+          ? result.activities
+              .slice(0, 200)
+              .map(({ data: _data, ...event }) => ({
+                ...event,
+                summary: event.summary
+                  ? truncateUtf8(event.summary, 512)
+                  : undefined,
+              }))
+          : [];
         const resultDetails = details("result", [detailSnapshot], {
-          activities: detailActivities,
-          nextCursor: result.nextCursor,
-          resultOutput: boundedOutput,
+          ...(diagnosticResult
+            ? {
+                activities: detailActivities,
+                nextCursor: result.nextCursor,
+                resultOutput: boundedOutput,
+              }
+            : {}),
+          ...(result.job.state === "completed"
+            ? { deliveredCompletedJobIds: [result.job.id] }
+            : {}),
         });
         while (
           resultDetails.activities?.length &&
@@ -2562,9 +3009,8 @@ export function createMultiAgent(
         container.addChild(new Text(snapshotText(snapshot), 0, 0));
       }
       const content = result.content[0];
-      if (info.action === "result") {
-        const output = info.resultOutput ??
-          (content?.type === "text" ? content.text : "(no assistant output yet)");
+      if (info.action === "result" && info.resultOutput !== undefined) {
+        const output = info.resultOutput;
         const label =
           info.jobs[0]?.job.state === "completed"
             ? "Final output:"
@@ -2573,7 +3019,8 @@ export function createMultiAgent(
         container.addChild(
           new Markdown(`${label}\n${output}`, 0, 0, getMarkdownTheme()),
         );
-      } else if (content?.type === "text" && info.action === "stats") {
+      } else if (content?.type === "text" &&
+          (info.action === "stats" || info.deliveredCompletedJobIds?.length)) {
         container.addChild(new Spacer(1));
         container.addChild(new Markdown(content.text, 0, 0, getMarkdownTheme()));
       }
@@ -2624,6 +3071,41 @@ export function createMultiAgent(
         0,
         0,
       );
+    },
+  });
+
+  pi.registerCommand("agent-wait", {
+    description: "Show or cancel the current background subagent wait observation",
+    async handler(args, ctx) {
+      bindWaitSession(ctx);
+      const action = args.trim() || "status";
+      if (action === "status") {
+        const pending = waitObserver.status();
+        ctx.ui.notify(
+          pending
+            ? `Observing ${pending.jobIds.join(", ")}; token=${pending.token}; ${pending.active ? "active" : "waiting for settlement"}.`
+            : "No background subagent wait observation is active.",
+          "info",
+        );
+        return;
+      }
+      if (action === "cancel") {
+        const pending = waitObserver.status();
+        // Fence registration reads already in flight even before a token exists.
+        invalidateWait();
+        if (!pending) {
+          ctx.ui.notify("No background subagent wait observation is active.", "info");
+          return;
+        }
+        pi.appendEntry("multi-agent-wait", {
+          action: "cancel",
+          token: pending.token,
+          jobIds: pending.jobIds,
+        });
+        ctx.ui.notify("Background wait observation cancelled; child jobs continue unchanged.", "info");
+        return;
+      }
+      ctx.ui.notify("Usage: /agent-wait <status|cancel>", "warning");
     },
   });
 

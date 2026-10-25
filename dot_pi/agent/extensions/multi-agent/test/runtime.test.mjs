@@ -118,8 +118,9 @@ const firstId = ${JSON.stringify(firstId)};
 const secondId = ${JSON.stringify(secondId)};
 const resultPath = ${JSON.stringify(resultPath)};
 const registeredTools = new Map();
+const eventHandlers = new Map();
 multiAgent({
-  on() {},
+  on(name, handler) { eventHandlers.set(name, handler); },
   registerTool(tool) { registeredTools.set(tool.name, tool); },
   registerCommand() {},
 });
@@ -165,18 +166,55 @@ const branch = [
 const ctx = {
   cwd: ${JSON.stringify(root)},
   hasUI: false,
+  isIdle: () => true,
+  hasPendingMessages: () => false,
   model: { provider: "test", id: "parent" },
-  ui: { confirm: async () => false },
+  ui: { confirm: async () => false, setStatus() {} },
   sessionManager: { getBranch: () => branch },
 };
 const text = (result) => result.content.find((item) => item.type === "text")?.text ?? "";
 const status = await registeredTool.execute("status", { action: "status", jobId: firstId }, undefined, undefined, ctx);
 const summary = await registeredTool.execute("summary", { action: "result", jobId: firstId }, undefined, undefined, ctx);
+branch.push({
+  type: "message",
+  id: "persisted-summary",
+  message: {
+    role: "toolResult",
+    toolCallId: "summary",
+    toolName: "subagent",
+    content: summary.content,
+    isError: false,
+    details: summary.details,
+  },
+});
 const full = await registeredTool.execute("full", { action: "result", jobId: firstId, view: "full" }, undefined, undefined, ctx);
 const singleWait = await registeredTool.execute("wait", { action: "wait", jobId: firstId, waitSeconds: 300, stallSeconds: 0 }, undefined, undefined, ctx);
+const persistentCtx = { ...ctx, mode: "rpc" };
+const parkedWait = await registeredTool.execute("parked", { action: "wait", jobId: firstId }, undefined, undefined, persistentCtx);
+const parkedMany = await registeredTool.execute("parked-many", { action: "wait_many", jobIds: [firstId, secondId] }, undefined, undefined, persistentCtx);
 const zeroWait = await registeredTool.execute("wait-zero", { action: "wait", jobId: firstId, waitSeconds: 0, stallSeconds: 0 }, undefined, undefined, ctx);
 let updateCount = 0;
 const manyWait = await registeredTool.execute("many", { action: "wait_many", jobIds: [firstId, firstId, secondId] }, undefined, () => { updateCount += 1; }, ctx);
+branch.push({
+  type: "message",
+  id: "persisted-many-wait",
+  message: {
+    role: "toolResult",
+    toolCallId: "many",
+    toolName: "subagent",
+    content: manyWait.content,
+    isError: false,
+    details: manyWait.details,
+  },
+});
+const repeatManyWait = await registeredTool.execute("repeat-many", { action: "wait_many", jobIds: [firstId, secondId] }, undefined, undefined, ctx);
+const deliveredBranch = branch.slice();
+branch.pop();
+const siblingWait = await registeredTool.execute("sibling-wait", { action: "wait", jobId: secondId }, undefined, undefined, ctx);
+branch.splice(0, branch.length, ...deliveredBranch);
+const reloadedTools = new Map();
+multiAgent({ on() {}, registerTool(tool) { reloadedTools.set(tool.name, tool); }, registerCommand() {} });
+const reloadedWait = await reloadedTools.get("subagent").execute("reloaded-wait", { action: "wait", jobId: secondId }, undefined, undefined, ctx);
 const stats = await registeredTool.execute("stats", { action: "stats" }, undefined, undefined, ctx);
 const metrics = await metricsTool.execute("metrics", { limit: 2 }, undefined, undefined, ctx);
 let metricsPathError = "";
@@ -272,8 +310,16 @@ fs.writeFileSync(resultPath, JSON.stringify({
   resultOutput: summary.details.resultOutput,
   summaryDetailsBytes: Buffer.byteLength(JSON.stringify(summary.details), "utf8"),
   singleWait: singleWait.details.observation,
+  parkedWait: { terminate: parkedWait.terminate, registration: parkedWait.details.waitRegistration },
+  parkedMany: { terminate: parkedMany.terminate, registration: parkedMany.details.waitRegistration },
   zeroWait: zeroWait.details.observation,
   manyWait: manyWait.details.observation,
+  manyWaitText: text(manyWait),
+  manyDeliveryIds: manyWait.details.deliveredCompletedJobIds,
+  repeatManyWaitText: text(repeatManyWait),
+  repeatManyDeliveryIds: repeatManyWait.details.deliveredCompletedJobIds,
+  siblingDeliveryIds: siblingWait.details.deliveredCompletedJobIds,
+  reloadedDeliveryIds: reloadedWait.details.deliveredCompletedJobIds,
   manyJobs: manyWait.details.jobs.map((snapshot) => snapshot.job.id),
   updateCount,
   statsText: text(stats),
@@ -340,6 +386,10 @@ fs.writeFileSync(resultPath, JSON.stringify({
     waitSeconds: 300,
     stallSeconds: 0,
   });
+  assert.equal(result.parkedWait.terminate, undefined);
+  assert.equal(result.parkedWait.registration, undefined);
+  assert.equal(result.parkedMany.terminate, undefined);
+  assert.equal(result.parkedMany.registration, undefined);
   assert.deepEqual(result.zeroWait, {
     reason: "terminal",
     stalledJobIds: [],
@@ -355,6 +405,14 @@ fs.writeFileSync(resultPath, JSON.stringify({
     stallSeconds: 600,
   });
   assert.deepEqual(result.manyJobs, [firstId, secondId]);
+  assert.deepEqual(result.manyDeliveryIds, [secondId]);
+  assert.match(result.manyWaitText, new RegExp(`Completed result for job=${secondId}`));
+  assert.doesNotMatch(result.manyWaitText, new RegExp(`Completed result for job=${firstId}`));
+  assert.doesNotMatch(result.manyWaitText, /request result|action=result/);
+  assert.deepEqual(result.repeatManyDeliveryIds, []);
+  assert.doesNotMatch(result.repeatManyWaitText, /Completed result for job=|request result/);
+  assert.deepEqual(result.siblingDeliveryIds, [secondId]);
+  assert.deepEqual(result.reloadedDeliveryIds, []);
   assert.equal(result.updateCount, 1);
   assert.match(result.statsText, /Subagent stats: 2\/2 retained job\(s\) from this active branch\./);
   assert.deepEqual(result.registeredToolNames, [
@@ -398,7 +456,7 @@ fs.writeFileSync(resultPath, JSON.stringify({
   assert.deepEqual(result.afterPreflight, result.beforePreflight);
 });
 
-test("public result handlers retain activity cursors and terminal errors", { concurrency: 1 }, async (t) => {
+test("public result handlers withhold running progress but retain diagnostics and terminal errors", { concurrency: 1 }, async (t) => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-ma-result-content-"));
   t.after(() => fs.promises.rm(root, { recursive: true, force: true }));
   const completedId = "content-completed-0000-0000-0000-000000000000";
@@ -464,7 +522,23 @@ const summary = await registeredTool.execute("summary", { action: "result", jobI
 const full = await registeredTool.execute("full", { action: "result", jobId: completedId, view: "full" }, undefined, undefined, ctx);
 const failedStatus = await registeredTool.execute("failed-status", { action: "status", jobId: failedId }, undefined, undefined, ctx);
 const failedResult = await registeredTool.execute("failed-result", { action: "result", jobId: failedId }, undefined, undefined, ctx);
+const jobDir = ${JSON.stringify(completed.jobDir)};
+const jobPath = jobDir + "/job.json";
+const runningJob = JSON.parse(fs.readFileSync(jobPath, "utf8"));
+fs.writeFileSync(jobPath, JSON.stringify({ ...runningJob, state: "running" }));
+const livePath = jobDir + "/live.json";
+const live = JSON.parse(fs.readFileSync(livePath, "utf8"));
+fs.writeFileSync(livePath, JSON.stringify({ ...live, partialAssistantOutput: "HEAD-output-TAIL" }));
+// An unverifiable live supervisor avoids orphan recovery without spawning a child.
+fs.writeFileSync(jobDir + "/process.json", JSON.stringify({ supervisorPid: process.pid }));
+const runningSummary = await registeredTool.execute("running-summary", { action: "result", jobId: completedId }, undefined, undefined, ctx);
+const runningFull = await registeredTool.execute("running-full", { action: "result", jobId: completedId, view: "full", cursor: 1 }, undefined, undefined, ctx);
+const runningWait = await registeredTool.execute("running-wait", { action: "wait", jobId: completedId, waitSeconds: 0, stallSeconds: 0 }, undefined, undefined, ctx);
 fs.writeFileSync(resultPath, JSON.stringify({
+  runningSummaryText: text(runningSummary),
+  runningSummaryDetails: runningSummary.details,
+  runningFullText: text(runningFull),
+  runningWaitText: text(runningWait),
   summaryText: text(summary),
   fullText: text(full),
   failedStatusText: text(failedStatus),
@@ -486,6 +560,16 @@ fs.writeFileSync(resultPath, JSON.stringify({
   assert.ok(Buffer.byteLength(result.failedStatusText, "utf8") < 900);
   assert.doesNotMatch(result.failedStatusText, /x{300}/);
   assert.match(result.failedResultText, /error=worker failure/);
+  assert.match(result.runningSummaryText, /state=running/);
+  assert.doesNotMatch(result.runningSummaryText, /HEAD-output|activity cursor|recent activity|usage=/);
+  assert.equal(result.runningSummaryDetails.resultOutput, undefined);
+  assert.equal(result.runningSummaryDetails.activities, undefined);
+  assert.equal(result.runningSummaryDetails.deliveredCompletedJobIds, undefined);
+  assert.match(result.runningFullText, /HEAD-output-TAIL/);
+  assert.match(result.runningFullText, /activity cursor: 2/);
+  assert.match(result.runningFullText, /2 assistant_message verified result/);
+  assert.doesNotMatch(result.runningFullText, /1 tool_start/);
+  assert.equal(result.runningWaitText, `job=${completedId} agent=scout state=running`);
 });
 
 // Tool registration is the session-wide exposure path: every new session that

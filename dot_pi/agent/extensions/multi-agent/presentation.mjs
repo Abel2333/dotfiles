@@ -73,6 +73,10 @@ function nextAction(snapshot, observation) {
   if (approval) {
     return `authorize jobId=${snapshot.job.id} requestId=${approval.id}`;
   }
+  if (snapshot.job.interruptCapability &&
+      (!snapshot.execution || snapshot.execution.state === "unverified")) {
+    return "execution unverified; retain protection and inspect execution details";
+  }
   if (observation?.reason === "stall" || observation?.reason === "deadline") {
     return "wait again to keep observing";
   }
@@ -187,8 +191,71 @@ export function summarizeResultOutput(output) {
   });
 }
 
+function requiresDetailedObservation(snapshot) {
+  return Boolean(
+    snapshot.pendingApprovals?.length ||
+    (snapshot.interruption && snapshot.interruption.state !== "stopped") ||
+    (snapshot.job.interruptCapability &&
+      (!snapshot.execution || snapshot.execution.state === "unverified" ||
+        (["completed", "failed", "aborted", "orphaned"].includes(snapshot.job.state) &&
+          snapshot.execution.state !== "stopped"))) ||
+    ["failed", "aborted", "orphaned"].includes(snapshot.job.state),
+  );
+}
+
+/** Render a minimal state line that does not expose live usage, logs, or assistant output. */
+export function formatMinimalSnapshot(snapshot) {
+  const job = snapshot.job;
+  return `job=${job.id} agent=${job.agent} state=${job.state}`;
+}
+
+/** Render a wait receipt, keeping ordinary deadline observations intentionally quiet. */
+export function formatObservationResult(snapshots, observation) {
+  return snapshots.map((snapshot) => {
+    if (!requiresDetailedObservation(snapshot) &&
+        (snapshot.job.state === "completed" ||
+          (observation?.reason === "deadline" &&
+            ["queued", "running"].includes(snapshot.job.state)))) {
+      return formatMinimalSnapshot(snapshot);
+    }
+    return formatCompactSnapshot(snapshot, observation);
+  }).join("\n");
+}
+
+/** Render one bounded automatic completed-result preview with an explicit diagnostic retrieval path. */
+export function formatAutomaticCompletedResult(snapshot, output) {
+  const source = String(output ?? "");
+  const preview = summarizeResultOutput(source);
+  const truncated =
+    Buffer.byteLength(preview, "utf8") < Buffer.byteLength(source, "utf8");
+  return [
+    `Completed result for job=${snapshot.job.id}:`,
+    preview || "(no assistant output)",
+    ...(truncated
+      ? [
+          "Output preview is truncated. Read action=result " +
+            `jobId=${snapshot.job.id} view=full for the retained bounded output and activity.`,
+        ]
+      : []),
+  ].join("\n");
+}
+
 /** Render either summary or explicitly requested bounded full delegated output. */
 export function formatResultContent(snapshot, output, view) {
+  if (view !== "full" && ["queued", "running"].includes(snapshot.job.state)) {
+    const approval = snapshot.pendingApprovals?.[0];
+    const controls = [
+      approval ? ` approval=${oneLine(approval.id, 128)}(${oneLine(approval.ruleName, 80)})` : "",
+      snapshot.interruption ? ` interrupt=${oneLine(snapshot.interruption.state, 40)}` : "",
+      snapshot.job.interruptCapability ? ` execution=${oneLine(snapshot.execution?.state ?? "unverified", 40)}` : "",
+    ].join("");
+    return [
+      formatMinimalSnapshot(snapshot) + (requiresDetailedObservation(snapshot)
+        ? `${controls} next=${nextAction(snapshot)}` : ""),
+      "",
+      `Result is not ready while ${snapshot.job.state}. Explicit diagnostics are available with view=full.`,
+    ].join("\n");
+  }
   const label = snapshot.job.state === "completed" ? "final output" : "current output";
   const rendered = view === "full" ? output : summarizeResultOutput(output);
   return [

@@ -262,6 +262,21 @@ export interface WaitObservationDetails {
   stallSeconds: number;
 }
 
+export interface WaitRegistrationBaseline {
+  terminal: string;
+  approval: string;
+  receipts: Array<{ jobId: string; fingerprint: string }>;
+}
+
+export interface WaitRegistration {
+  version: 1;
+  token: string;
+  toolCallId: string;
+  jobIds: string[];
+  stallSeconds: number;
+  baseline: WaitRegistrationBaseline;
+}
+
 export interface SubagentDetails {
   action:
     | "start"
@@ -279,6 +294,8 @@ export interface SubagentDetails {
   failures?: string[];
   notes?: string[];
   observation?: WaitObservationDetails;
+  deliveredCompletedJobIds?: string[];
+  waitRegistration?: WaitRegistration;
   resultOutput?: string;
   stats?: unknown;
 }
