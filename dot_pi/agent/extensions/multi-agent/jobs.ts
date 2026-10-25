@@ -1,5 +1,13 @@
+import { initializeControl, readControl, requestInterrupt, withControl, updateInterrupt } from "./control.mjs";
+import { executionProof, sealExecutionStop, signalManagedExecutions } from "./execution.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { validateResumeSource, validateCompletedSource } from "./resume";
+import { readSessionBytes } from "./session-history";
+import { readResumeBytes, parseResumeJson } from "./resume-history";
+import { assertSourceDirectory, validateFollowupSource } from "./continuation";
+import { newExecutionEntryFilter } from "./continuation-boundary.mjs";
+import { initializeMailbox, observeMailbox, readRegularJson, admitMessage, finishMailbox } from "./mailbox.mjs";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -173,6 +181,7 @@ async function publishLegacyWriterRetirement(): Promise<void> {
 async function ensureLegacyProjectWriterRetired(
   jobId: string,
   signal?: AbortSignal,
+  noRecovery = false,
 ): Promise<void> {
   for (;;) {
     try {
@@ -198,7 +207,7 @@ async function ensureLegacyProjectWriterRetired(
         jobId,
         signal,
         waitMs: 0,
-        canRecover: canRecoverJobLease,
+        canRecover: noRecovery ? async () => false : canRecoverJobLease,
       })) as LeaseHandle;
     } catch (error) {
       throw new Error(
@@ -299,7 +308,7 @@ async function readImplementerCapacity(): Promise<
   }
 }
 
-async function reconcileReservedImplementerSlots(): Promise<boolean> {
+async function reconcileReservedImplementerSlots(noRecovery = false): Promise<boolean> {
   let entries: string[];
   try {
     entries = await fs.promises.readdir(MULTI_AGENT_LEASE_DIR);
@@ -318,7 +327,7 @@ async function reconcileReservedImplementerSlots(): Promise<boolean> {
       probe = (await acquireLease(implementerSlotPath(index), {
         name: `implementer-slot:${index + 1}`,
         waitMs: 0,
-        canRecover: canRecoverJobLease,
+        canRecover: noRecovery ? async () => false : canRecoverJobLease,
       })) as LeaseHandle;
     } catch (error) {
       if (isLeaseContention(error, "implementer-slot:")) {
@@ -334,10 +343,11 @@ async function reconcileReservedImplementerSlots(): Promise<boolean> {
 
 async function ensureImplementerCapacity(
   requested: number,
+  noRecovery = false,
 ): Promise<number> {
   const current = await readImplementerCapacity();
   if (current?.limit === requested) return requested;
-  const hasReservedSlot = await reconcileReservedImplementerSlots();
+  const hasReservedSlot = await reconcileReservedImplementerSlots(noRecovery);
   if (!current && hasReservedSlot) {
     throw new Error(
       "Implementer capacity record is missing while slots are reserved",
@@ -384,6 +394,7 @@ async function acquireImplementerSlot(
   jobId: string,
   signal: AbortSignal | undefined,
   waitMs: number,
+  noRecovery = false,
 ): Promise<LeaseHandle> {
   const deadline = Date.now() + Math.max(0, waitMs);
   for (;;) {
@@ -397,7 +408,7 @@ async function acquireImplementerSlot(
     let limit = 0;
     let guardReleaseError: unknown;
     try {
-      limit = await ensureImplementerCapacity(configuredImplementerLimit());
+      limit = await ensureImplementerCapacity(configuredImplementerLimit(), noRecovery);
       for (let index = 0; index < limit; index += 1) {
         try {
           slot = (await acquireLease(implementerSlotPath(index), {
@@ -405,7 +416,7 @@ async function acquireImplementerSlot(
             jobId,
             signal,
             waitMs: 0,
-            canRecover: canRecoverJobLease,
+            canRecover: noRecovery ? async () => false : canRecoverJobLease,
           })) as LeaseHandle;
           break;
         } catch (error) {
@@ -556,6 +567,22 @@ function childIdentity(
   record: ProcessRecord | undefined,
 ): ProcessIdentityState {
   if (!record) return "dead";
+  if (record.transport === "rpc") {
+    const identity = inspectProcessIdentity(record.childPid, record.childStartToken, []);
+    if (identity !== "owned") return identity;
+    if (record.rpcSessionId !== record.jobId) return "unverified";
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(`/proc/${record.childPid}/environ`, "r");
+      const buffer = Buffer.alloc(128 * 1024 + 1);
+      const length = fs.readSync(fd, buffer, 0, buffer.length, 0);
+      if (length === buffer.length) return "unverified";
+      const env = buffer.subarray(0, length).toString("utf8").split("\0");
+      return env.includes(`PI_MULTI_AGENT_JOB_ID=${record.jobId}`) &&
+        env.includes(`PI_MULTI_AGENT_ROLE=${record.role ?? "scout"}`) && env.includes(`PI_MULTI_AGENT_MODE=${record.mode ?? "research"}`) ? "owned" : "foreign";
+    } catch { return "unverified"; }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
   return inspectProcessIdentity(record.childPid, record.childStartToken, [
     "--session-id",
     record.jobId,
@@ -706,8 +733,10 @@ function messageText(content: unknown): string {
 
 async function readSessionFinalOutput(
   sessionPath: string | undefined,
+  job: SubagentJobRecord,
 ): Promise<string> {
   if (!sessionPath) return "";
+  const isNewEntry = newExecutionEntryFilter(job.continuation, job.id);
   let finalOutput = "";
   try {
     for await (const line of readBoundedLines(
@@ -717,6 +746,7 @@ async function readSessionFinalOutput(
       if (!line.trim()) continue;
       try {
         const entry = JSON.parse(line);
+        if (!isNewEntry(entry)) continue;
         if (entry.type === "message" && entry.message?.role === "assistant") {
           const text = messageText(entry.message.content);
           if (text) {
@@ -740,6 +770,10 @@ async function markOrphaned(
   reason: string,
 ): Promise<SubagentJobRecord> {
   const now = new Date().toISOString();
+  if (readRegularJson(jobPath(jobDir)).transport === "rpc") {
+    try { await finishMailbox(jobDir, "Supervisor orphaned; uncertain sends are not replayed"); }
+    catch { /* A damaged auxiliary ledger must not prevent terminal reconciliation. Admission still fails closed. */ }
+  }
   const job = await mutateJob(jobDir, (current) => ({
     ...current,
     state: "orphaned",
@@ -777,6 +811,10 @@ async function markStartFailed(
   message: string,
 ): Promise<{ job: SubagentJobRecord; live: JobLiveSnapshot }> {
   const now = new Date().toISOString();
+  if (readRegularJson(jobPath(jobDir)).transport === "rpc") {
+    try { await finishMailbox(jobDir, "Job failed to start"); }
+    catch { /* Preserve the retained failure even when auxiliary receipts cannot be finalized. */ }
+  }
   const job = await mutateJob(jobDir, (current) => ({
     ...current,
     state: "failed",
@@ -843,6 +881,10 @@ async function releasePersistedJobLeases(
   job: SubagentJobRecord,
   strict = false,
 ): Promise<void> {
+  if (job.interruptCapability && (await sealExecutionStop(job)).state !== "stopped") {
+    if (strict) throw new Error("Managed execution stop is unconfirmed; leases retained");
+    return;
+  }
   let firstError: unknown;
   for (const lease of [...(job.leases ?? [])].reverse()) {
     try {
@@ -928,6 +970,7 @@ async function canRecoverJobLease(record: {
   try {
     const snapshot = await getJobSnapshot(record.jobId);
     return (
+      (!snapshot.job.interruptCapability || snapshot.execution?.state === "stopped") &&
       TERMINAL_JOB_STATES.has(snapshot.job.state) &&
       (snapshot.supervisorIdentity === "dead" ||
         snapshot.supervisorIdentity === "foreign") &&
@@ -953,13 +996,14 @@ async function canRecoverWorktreeWriterLease(record: {
 export async function acquireFeasibilityLease(
   jobId: string,
   signal?: AbortSignal,
+  noRecovery = false,
 ): Promise<LeaseHandle> {
   return (await acquireLease(FEASIBILITY_LEASE_PATH, {
     name: "feasibility",
     jobId,
     signal,
-    waitMs: 1000,
-    canRecover: canRecoverJobLease,
+    waitMs: noRecovery ? 0 : 1000,
+    canRecover: noRecovery ? async () => false : canRecoverJobLease,
   })) as LeaseHandle;
 }
 
@@ -978,18 +1022,19 @@ export async function acquireImplementerLeases(
   jobId: string,
   signal?: AbortSignal,
   waitMs = IMPLEMENTER_LEASE_WAIT_MS,
+  noRecovery = false,
 ): Promise<LeaseHandle[]> {
-  await ensureLegacyProjectWriterRetired(jobId, signal);
+  await ensureLegacyProjectWriterRetired(jobId, signal, noRecovery);
   const canonicalRoot = await canonicalGitWorktreeRoot(worktreeRoot);
   const writer = (await acquireLease(worktreeWriterLeasePath(canonicalRoot), {
     name: `worktree-writer:${canonicalRoot}`,
     jobId,
     signal,
     waitMs,
-    canRecover: canRecoverWorktreeWriterLease,
+    canRecover: noRecovery ? async () => false : canRecoverWorktreeWriterLease,
   })) as LeaseHandle;
   try {
-    const slot = await acquireImplementerSlot(jobId, signal, waitMs);
+    const slot = await acquireImplementerSlot(jobId, signal, waitMs, noRecovery);
     return [writer, slot];
   } catch (error) {
     try {
@@ -1021,6 +1066,92 @@ export function createJobId(): string {
   return randomUUID();
 }
 
+/**
+ * Read a retained follow-up source without reconciling lifecycle or leases.
+ * @param id Exact branch-authorized source job ID.
+ * @returns Validated source bytes, settings and provenance for internal launch preparation.
+ * @throws On missing, active, malformed or unsupported source records.
+ */
+export async function readFollowupSource(id: string) {
+  const dir = assertSourceDirectory(JOBS_ROOT, id);
+  const stored = JSON.parse(readSessionBytes(jobPath(dir), "legacy-scout", 1024 * 1024).toString("utf8"));
+  if (stored.agent !== "scout") return readStrictContinuationSource(id, "completed");
+  const snapshot = await getJobSnapshotReadOnly(id);
+  if (snapshot.job.id !== id || snapshot.job.agent !== "scout") throw new Error("Source job identity changed");
+  return validateFollowupSource(snapshot, JOBS_ROOT);
+}
+
+/** Read a branch-authorized interrupted source without lifecycle reconciliation, lease recovery or seal creation. */
+export async function readResumeSource(id: string) {
+  return readStrictContinuationSource(id, "interrupted");
+}
+
+async function readStrictContinuationSource(id: string, policy: "completed" | "interrupted") {
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(id)) throw new Error("Invalid resume source ID");
+  const dir = path.join(fs.realpathSync(JOBS_ROOT), id);
+  if (fs.realpathSync(dir) !== dir || !fs.lstatSync(dir).isDirectory()) throw new Error("Invalid resume source directory");
+  const stored = parseResumeJson(new TextDecoder("utf-8", { fatal: true }).decode(readResumeBytes(jobPath(dir), 1024 * 1024)));
+  if (stored.id !== id || stored.jobDir !== dir || stored.sessionDir !== path.join(dir, "sessions")) throw new Error("Resume source identity mismatch");
+  for (const file of [processPath(dir), livePath(dir)]) parseResumeJson(new TextDecoder("utf-8", { fatal: true }).decode(readResumeBytes(file, 1024 * 1024)));
+  const snapshot = await getJobSnapshotReadOnly(id);
+  if (snapshot.job.id !== id || snapshot.job.jobDir !== dir) throw new Error("Resume source identity mismatch");
+  return policy === "completed" ? validateCompletedSource(snapshot) : validateResumeSource(snapshot);
+}
+
+/** Acquire canonical writer protection for a borrowed feasibility worktree without recovering stale owners. */
+export async function acquireResumeWorktreeLease(root: string, jobId: string, signal?: AbortSignal): Promise<LeaseHandle> {
+  const canonicalRoot = await canonicalGitWorktreeRoot(root);
+  return await acquireLease(worktreeWriterLeasePath(canonicalRoot), {
+    name: `worktree-writer:${canonicalRoot}`, jobId, signal, waitMs: 0, canRecover: async () => false,
+  }) as LeaseHandle;
+}
+
+/** Read a messaging source without lifecycle mutation; reject redirected or unbounded metadata. */
+export function readMessageSource(id: string): SubagentJobRecord {
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(id)) throw new Error("Invalid message job ID");
+  const dir = path.join(JOBS_ROOT, id);
+  if (fs.realpathSync(dir) !== dir || !fs.lstatSync(dir).isDirectory()) throw new Error("Invalid message source directory");
+  const job = readRegularJson(jobPath(dir)) as SubagentJobRecord;
+  if (job.id !== id || job.jobDir !== dir || job.sessionDir !== path.join(dir, "sessions") ||
+      job.agent !== "scout" || job.mode !== "research" || job.transport !== "rpc") {
+    throw new Error("Messaging requires an owned RPC scout/research source");
+  }
+  const launch = readRegularJson(launchPath(dir)) as LaunchConfig;
+  if (launch.jobId !== id || launch.transport !== "rpc" || launch.cwd !== job.cwd ||
+      launch.initialPrompt !== `Task: ${job.task}` || launch.env.PI_MULTI_AGENT_SOURCE_ROOT !== job.sourceRoot ||
+      launch.env.PI_MULTI_AGENT_JOB_ID !== id || launch.env.PI_MULTI_AGENT_ROLE !== "scout" ||
+      launch.env.PI_MULTI_AGENT_MODE !== "research" || job.workspace ||
+      fs.realpathSync(job.cwd) !== job.cwd || fs.realpathSync(job.sourceRoot) !== job.sourceRoot ||
+      fs.realpathSync(job.sessionDir) !== job.sessionDir) {
+    throw new Error("Message source does not match its frozen RPC launch");
+  }
+  if (job.rpcIdentity && (job.rpcIdentity.sessionId !== id || job.rpcIdentity.sessionFile !== job.sessionPath ||
+      path.dirname(job.rpcIdentity.sessionFile) !== job.sessionDir)) throw new Error("Invalid RPC source identity");
+  return job;
+}
+
+/** Admit under the supervisor's close lease; revalidate source, live identity and synchronous parent authority at commit. */
+export async function sendJobMessage(
+  source: SubagentJobRecord,
+  input: { messageId: string; message: string },
+  authorize: (job: SubagentJobRecord, retry: boolean) => object,
+) {
+  const frozen = (job: SubagentJobRecord) => JSON.stringify([job.id, job.agent, job.mode, job.cwd, job.sourceRoot,
+    job.model, job.thinking, job.task, job.goalBinding, job.continuation, job.rpcIdentity]);
+  return admitMessage(source.jobDir, input, (retry: boolean, ledger: { jobId: string }) => {
+    const job = readMessageSource(source.id);
+    if (ledger.jobId !== job.id || frozen(job) !== frozen(source)) throw new Error("Message source changed before admission");
+    if (!retry) {
+      const record = readRegularJson(processPath(job.jobDir), 8192) as ProcessRecord;
+      if (job.state !== "running" || !job.rpcIdentity || record.jobId !== job.id || record.phase !== "supervisor" ||
+          supervisorIdentity(record, job.jobDir) !== "owned" || childIdentity(record) !== "owned") {
+        throw new Error(`Messaging requires verified live running RPC execution (state=${job.state}, supervisor=${supervisorIdentity(record, job.jobDir)}, child=${childIdentity(record)}, phase=${record.phase})`);
+      }
+    }
+    return authorize(job, retry);
+  });
+}
+
 export async function startJob(options: {
   id: string;
   config: AgentConfig;
@@ -1030,6 +1161,9 @@ export async function startJob(options: {
   feasibilityLease?: LeaseHandle;
   implementerLeases?: LeaseHandle[];
   guardPath: string;
+  followup?: Awaited<ReturnType<typeof readFollowupSource>>;
+  resume?: Awaited<ReturnType<typeof readResumeSource>>;
+  beforeDispatch?: () => Promise<void>;
 }): Promise<JobSnapshot> {
   const id = options.id;
   const leases = ownedJobLeases(options);
@@ -1069,6 +1203,9 @@ export async function startJob(options: {
     workspace: options.workspace.record,
     leases: leases.map((lease) => leaseReference(lease)) as LeaseReference[],
     goalBinding: options.task.goalBinding,
+    continuation: (options.resume ?? options.followup)?.provenance,
+    transport: "rpc",
+    interruptCapability: 1,
   };
   const live: JobLiveSnapshot = {
     jobId: id,
@@ -1100,6 +1237,7 @@ export async function startJob(options: {
   let supervisorPid: number | undefined;
   let supervisorStartToken: string | undefined;
   try {
+    initializeControl(jobDir, id);
     const launch = await prepareAgentLaunch({
       jobId: id,
       jobDir,
@@ -1109,8 +1247,13 @@ export async function startJob(options: {
       model: options.model,
       workspace: options.workspace,
       guardPath: options.guardPath,
+      followup: options.followup,
+      resume: options.resume,
     });
     await atomicWriteJson(launchPath(jobDir), launch);
+    if (job.transport === "rpc") initializeMailbox(jobDir, id);
+    // Authorization must survive async runtime/snapshot preparation.
+    await options.beforeDispatch?.();
 
     logFd = fs.openSync(path.join(jobDir, "supervisor.log"), "a", 0o600);
     const supervisor = spawn(process.execPath, [SUPERVISOR_PATH, jobDir], {
@@ -1206,6 +1349,7 @@ export async function startJob(options: {
     const failed = await markStartFailed(jobDir, message);
     if (
       processRecoveryVerified &&
+      (!job.interruptCapability || executionProof(job).state === "stopped") &&
       (supervisorState === "dead" || supervisorState === "foreign") &&
       (childState === "dead" || childState === "foreign")
     ) {
@@ -1246,6 +1390,7 @@ export async function getJobSnapshotReadOnly(
 ): Promise<JobSnapshot> {
   const jobDir = await resolveJobDir(reference);
   const job = await readJson<SubagentJobRecord>(jobPath(jobDir));
+  const messaging = observeMailbox(jobDir, job.transport === "rpc");
   const processRecord = await readProcess(jobDir);
   const supervisorState = supervisorIdentity(processRecord, jobDir);
   const childState = childIdentity(processRecord);
@@ -1282,7 +1427,51 @@ export async function getJobSnapshotReadOnly(
     supervisorIdentity: supervisorState,
     childIdentity: childState,
     pendingApprovals,
+    execution: executionProof(job),
+    interruption: observeInterruption(job),
+    messaging,
   };
+}
+
+function observeInterruption(job: SubagentJobRecord) {
+  if (!job.interruptCapability) return undefined;
+  try { return readControl(job.jobDir)?.interruption; }
+  catch { return { state: "unconfirmed", reason: "Control evidence unavailable" }; }
+}
+
+/** Request cooperative interruption of a frozen retained launch; caller supplies current-branch authorization. */
+export async function interruptJob(id: string, authorize: () => void) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(id)) throw new Error("Invalid interrupt job ID");
+  const dir = path.join(JOBS_ROOT, id);
+  if (fs.realpathSync(dir) !== dir || !fs.lstatSync(dir).isDirectory()) throw new Error("Invalid interrupt source directory");
+  return requestInterrupt(dir, () => {
+    authorize();
+    const job = readRegularJson(jobPath(dir)) as SubagentJobRecord;
+    const launch = readRegularJson(launchPath(dir)) as LaunchConfig;
+    if (job.id !== id || job.jobDir !== dir || job.interruptCapability !== 1 || job.transport !== "rpc" ||
+        launch.jobId !== id || launch.transport !== "rpc" || launch.cwd !== job.cwd ||
+        launch.env.PI_MULTI_AGENT_JOB_ID !== id || launch.env.PI_MULTI_AGENT_ROLE !== job.agent ||
+        launch.env.PI_MULTI_AGENT_MODE !== job.mode || launch.env.PI_MULTI_AGENT_CONTROL_DIR !== dir) {
+      throw new Error("Interrupt source does not match its frozen capable launch");
+    }
+  });
+}
+
+async function stopOrphanExecutions(job: SubagentJobRecord) {
+  if (!job.interruptCapability) return;
+  await withControl(job.jobDir, control => { if (control) control.admission = "closed"; });
+  signalManagedExecutions(job, "SIGTERM");
+  const deadline = Date.now() + CHILD_TERMINATION_GRACE_MS;
+  while (executionProof(job).state === "live" && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+  if (executionProof(job).state === "live") {
+    signalManagedExecutions(job, "SIGKILL");
+    const deadline = Date.now() + 1000;
+    while (executionProof(job).state === "live" && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  const proof = await sealExecutionStop(job);
+  await updateInterrupt(job.jobDir, proof.state === "stopped"
+    ? { state: "stopped", method: "orphan-recovery", lastEvidence: "Verified supervised groups quiescent; no work replayed" }
+    : { state: "unconfirmed", reason: `Managed execution ${proof.state}; protection retained` });
 }
 
 export async function getJobSnapshot(reference: string): Promise<JobSnapshot> {
@@ -1330,6 +1519,9 @@ export async function getJobSnapshot(reference: string): Promise<JobSnapshot> {
     childState = await terminateOwnedChild(processRecord);
   }
 
+  if (job.interruptCapability && job.state === "orphaned" && (supervisorState === "dead" || supervisorState === "foreign")) {
+    await stopOrphanExecutions(job);
+  }
   if (
     TERMINAL_JOB_STATES.has(job.state) &&
     (supervisorState === "dead" || supervisorState === "foreign") &&
@@ -1372,6 +1564,9 @@ export async function getJobSnapshot(reference: string): Promise<JobSnapshot> {
     supervisorIdentity: supervisorState,
     childIdentity: childState,
     pendingApprovals,
+    execution: executionProof(job),
+    interruption: observeInterruption(job),
+    messaging: observeMailbox(jobDir, job.transport === "rpc"),
   };
 }
 
@@ -1574,7 +1769,7 @@ export async function getJobResult(
     snapshot.job.sessionPath ??
     (await findSessionPath(snapshot.job.sessionDir));
   const finalOutput = TERMINAL_JOB_STATES.has(snapshot.job.state)
-    ? (await readSessionFinalOutput(sessionPath)) ||
+    ? (await readSessionFinalOutput(sessionPath, snapshot.job)) ||
       snapshot.live.latestCompletedOutput
     : undefined;
   return {
@@ -1606,6 +1801,12 @@ export async function abortJob(reference: string): Promise<JobSnapshot> {
     return getJobSnapshot(snapshot.job.id);
   }
 
+  if (snapshot.job.interruptCapability && (snapshot.supervisorIdentity === "dead" || snapshot.supervisorIdentity === "foreign")) {
+    await stopOrphanExecutions(snapshot.job);
+    await updateInterrupt(snapshot.job.jobDir, { method: "explicit-abort" });
+    return getJobSnapshot(snapshot.job.id);
+  }
+
   if (
     snapshot.childIdentity === "owned" &&
     processRecord &&
@@ -1626,6 +1827,9 @@ export async function cleanupJob(
   reference: string,
 ): Promise<SubagentJobRecord> {
   const snapshot = await getJobSnapshot(reference);
+  if (snapshot.job.interruptCapability && snapshot.execution?.state !== "stopped") {
+    throw new Error(`Cannot clean job ${snapshot.job.id}: managed execution stop is unconfirmed`);
+  }
   if (!TERMINAL_JOB_STATES.has(snapshot.job.state)) {
     throw new Error(`Cannot clean active job ${snapshot.job.id}`);
   }
@@ -1660,6 +1864,7 @@ export async function findJobUsingWorkspace(
     if (!activeOnly) return true;
     return (
       !TERMINAL_JOB_STATES.has(snapshot.job.state) ||
+      (snapshot.job.interruptCapability && snapshot.execution?.state !== "stopped") ||
       snapshot.supervisorIdentity === "owned" ||
       snapshot.supervisorIdentity === "unverified" ||
       snapshot.childIdentity === "owned" ||
@@ -1679,7 +1884,8 @@ export async function hasActiveFeasibilityJob(): Promise<boolean> {
   return jobs.some(
     (snapshot) =>
       snapshot.job.agent === "feasibility" &&
-      !TERMINAL_JOB_STATES.has(snapshot.job.state),
+      (!TERMINAL_JOB_STATES.has(snapshot.job.state) ||
+        (snapshot.job.interruptCapability && snapshot.execution?.state !== "stopped")),
   );
 }
 

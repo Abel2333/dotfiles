@@ -11,7 +11,7 @@ const RUNNER_PATH = path.join(EXTENSION_ROOT, "runner.ts");
 const CHILD_GUARD_PATH = path.join(EXTENSION_ROOT, "child-guard.ts");
 const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-test("optional thinking levels are forwarded before the final initial task and omission preserves the model", async (t) => {
+test("all roles preserve configured thinking/model and frozen tool sets over RPC", async (t) => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-ma-thinking-"));
   t.after(() => fs.promises.rm(root, { recursive: true, force: true }));
   const output = path.join(root, "result.json");
@@ -36,7 +36,7 @@ for (const [index, thinking] of levels.entries()) {
     workspace: { mode: "research", cwd: root, sourceRoot: root },
     guardPath: ${JSON.stringify(CHILD_GUARD_PATH)},
   });
-  launches.push({ thinking, args: launch.args });
+  launches.push({ thinking, args: launch.args, initialPrompt: launch.initialPrompt });
 }
 const omittedDir = path.join(root, "job-omitted");
 const omitted = await prepareAgentLaunch({
@@ -70,11 +70,14 @@ for (const spec of roleSpecs) {
   });
   roleLaunches.push({
     agent: spec.agent,
+    transport: launch.transport,
+    initialPrompt: launch.initialPrompt,
+    last: launch.args.at(-1),
     tools: launch.args[launch.args.indexOf("--tools") + 1].split(","),
     excluded: launch.args[launch.args.indexOf("--exclude-tools") + 1],
   });
 }
-fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({ launches, omitted: omitted.args, roleLaunches }));
+fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({ launches, omitted: omitted.args, omittedPrompt: omitted.initialPrompt, roleLaunches }));
 export default function() {}`,
   );
   const result = spawnSync(
@@ -98,16 +101,19 @@ export default function() {}`,
     assert.ok(index >= 0, launch.thinking);
     assert.equal(launch.args[index + 1], launch.thinking);
     assert.equal(launch.args[launch.args.indexOf("--model") + 1], "provider/model:high");
-    assert.equal(launch.args.at(-1), `Task: inspect ${launch.thinking}`);
+    assert.equal(launch.args[launch.args.indexOf("--mode") + 1], "rpc");
+    assert.equal(launch.initialPrompt, `Task: inspect ${launch.thinking}`);
     assert.ok(index < launch.args.length - 1);
   }
   assert.equal(data.omitted.includes("--thinking"), false);
   assert.equal(data.omitted[data.omitted.indexOf("--model") + 1], "provider/model:high");
-  assert.equal(data.omitted.at(-1), "Task: inspect default");
+  assert.equal(data.omittedPrompt, "Task: inspect default");
   const roleTools = Object.fromEntries(
     data.roleLaunches.map((launch) => [launch.agent, launch]),
   );
   for (const launch of Object.values(roleTools)) {
+    assert.equal(launch.transport, "rpc");
+    assert.equal(launch.initialPrompt, "Task: inspect role tools");
     assert.ok(launch.tools.includes("subagent_metrics"));
     assert.equal(launch.tools.includes("subagent"), false);
     for (const tool of [
@@ -123,7 +129,7 @@ export default function() {}`,
     }
     assert.equal(
       launch.excluded,
-      "subagent,agent_goal,agent_goal_set,agent_goal_revise,agent_goal_record,agent_goal_reaccept,agent_goal_complete,agent_goal_abandon,subagent_start,subagent_start_many,subagent_start_bound,subagent_start_many_bound",
+      "subagent,agent_goal,agent_goal_set,agent_goal_revise,agent_goal_record,agent_goal_reaccept,agent_goal_complete,agent_goal_abandon,subagent_start,subagent_start_many,subagent_start_bound,subagent_start_many_bound,subagent_followup,subagent_followup_bound,subagent_resume,subagent_resume_bound,subagent_send,subagent_interrupt",
     );
   }
   assert.equal(roleTools.scout.tools.includes("bash"), false);

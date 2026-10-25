@@ -40,6 +40,10 @@ export const START_TOOL_NAMES = Object.freeze([
   "subagent_start_many",
   "subagent_start_bound",
   "subagent_start_many_bound",
+  "subagent_followup",
+  "subagent_followup_bound",
+  "subagent_resume",
+  "subagent_resume_bound",
 ]);
 
 const START_TOOL_VARIANTS = Object.freeze({
@@ -47,13 +51,17 @@ const START_TOOL_VARIANTS = Object.freeze({
   subagent_start_many: Object.freeze({ many: true, bound: false }),
   subagent_start_bound: Object.freeze({ many: false, bound: true }),
   subagent_start_many_bound: Object.freeze({ many: true, bound: true }),
+  subagent_followup: Object.freeze({ many: false, bound: false, followup: true }),
+  subagent_followup_bound: Object.freeze({ many: false, bound: true, followup: true }),
+  subagent_resume: Object.freeze({ many: false, bound: false, resume: true }),
+  subagent_resume_bound: Object.freeze({ many: false, bound: true, resume: true }),
 });
 
 /**
  * Resolve the fixed startup shape encoded by a public tool name.
  *
  * @param {unknown} toolName Candidate tool name.
- * @returns {{many: boolean, bound: boolean} | undefined} The fixed shape, or undefined for a non-startup tool.
+ * @returns {{many: boolean, bound: boolean, followup?: boolean, resume?: boolean} | undefined} The fixed shape, or undefined for a non-startup tool.
  */
 export function startupToolVariant(toolName) {
   return typeof toolName === "string"
@@ -76,4 +84,6 @@ export const CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES = Object.freeze([
   LEGACY_START_TOOL_NAME,
   ...GOAL_TOOL_NAMES,
   ...START_TOOL_NAMES,
+  "subagent_send",
+  "subagent_interrupt",
 ]);

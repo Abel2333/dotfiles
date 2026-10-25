@@ -2,6 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
   isToolCallEventType,
+  createBashToolDefinition,
+  getShellConfig,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -14,6 +16,8 @@ import { validateGoalBinding } from "./goal-state.mjs";
 import {
   CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES,
 } from "./startup-contract.mjs";
+import { assertAdmission } from "./control.mjs";
+import { managedBashOperations } from "./execution.mjs";
 import type { AgentName, WorkspaceMode } from "./types";
 
 const READ_ONLY_COMMANDS = new Set([
@@ -393,6 +397,29 @@ export default function childGuard(pi: ExtensionAPI) {
   const writableRoot = process.env.PI_MULTI_AGENT_WRITABLE_ROOT;
   const runtimeRoot = process.env.PI_MULTI_AGENT_RUNTIME_ROOT;
   if (!role || !mode) return;
+  const controlDir = process.env.PI_MULTI_AGENT_CONTROL_DIR;
+  if (controlDir) {
+    if (role !== "scout") {
+      // Action APIs (including settings) are unavailable while extensions load.
+      const operations = managedBashOperations(controlDir, () => getShellConfig(pi.getSettings().shellPath));
+      const definition = createBashToolDefinition(process.cwd(), { operations });
+      pi.registerTool({
+        ...definition,
+        async execute(...args) {
+          const settings = pi.getSettings();
+          return createBashToolDefinition(process.cwd(), {
+            operations,
+            shellPath: settings.shellPath,
+            commandPrefix: settings.shellCommandPrefix,
+          }).execute(...args);
+        },
+      });
+    }
+    pi.on("input", () => {
+      try { assertAdmission(controlDir, undefined, true); }
+      catch { return { action: "handled" }; }
+    });
+  }
 
   const goalContextPath = process.env.PI_MULTI_AGENT_GOAL_CONTEXT_PATH;
   const goalContext = loadFrozenGoalContext(
@@ -401,6 +428,11 @@ export default function childGuard(pi: ExtensionAPI) {
     role,
     mode,
   );
+
+  // Normal reminders are request-local; defensively discard any historical copies.
+  if (process.env.PI_MULTI_AGENT_FOLLOWUP === "1") {
+    pi.on("context", (event) => ({ messages: removeGoalReminderMessages(event.messages) }));
+  }
 
   if (goalContext) {
     const fallbackTurns = resolveFallbackModelTurns();
@@ -486,6 +518,10 @@ export default function childGuard(pi: ExtensionAPI) {
   const readOnly = !writable;
 
   pi.on("tool_call", async (event, ctx) => {
+    if (controlDir) {
+      try { assertAdmission(controlDir, ctx.signal, true); }
+      catch { return { block: true, reason: "Job stop gate is closed" }; }
+    }
     const toolName = (event as { toolName?: unknown }).toolName;
     if (typeof toolName === "string" && CHILD_EXCLUDED_ORCHESTRATION_TOOLS.has(toolName)) {
       return {

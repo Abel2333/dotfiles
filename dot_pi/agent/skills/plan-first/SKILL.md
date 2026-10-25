@@ -1,13 +1,15 @@
 ---
 name: plan-first
-description: "Plan complex tasks before execution by defining risk, numbered acceptance criteria, scope priorities, verification, review budget, and exit conditions for approval."
+description: "Plan work with material risk, design decisions, or undo cost using scoped acceptance criteria, verification, review budgets, and approval."
 ---
 
 # Plan-First Workflow
 
-Use this workflow for work that spans multiple files, changes an API or persisted
-format, adds a module or service, contains meaningful architecture decisions, or
-would be costly to undo. Straightforward work may proceed without a formal plan.
+Use this workflow for material risk, design decisions, or undo cost, such as
+incompatible API or persisted-format changes. Complexity or multiple files alone
+does not require a formal plan. Clear small authorized work may use inline scope,
+acceptance criteria, and checks. Reuse an existing approved plan when it covers
+the work.
 
 ## 1. Clarify Before Planning
 
@@ -47,8 +49,11 @@ Every non-trivial plan also includes:
 - `Non-goals`: work that must not be included.
 - `Scope`: files or modules to touch and important boundaries to preserve.
 - `Approach` or phased sub-plans: ordered changes and why they belong there.
-- `Verification Commands`: deterministic commands and any resource/discovery
-  checks that prove the acceptance criteria.
+- `Verification Commands`: deterministic commands and resource/discovery checks,
+  distinguishing implementer self-tests from key final acceptance checks the
+  parent independently executes on the final working tree, including uncommitted
+  changes, after active writer/reviewer conflicts clear. Reviewers inspect evidence
+  statically and identify gaps; child logs do not count as parent execution.
 - `Review Modes`: whether requirements, maintainability, or verification review
   is needed, with the intended scope.
 - `Maximum Remediation Rounds`: normally one; define any exception explicitly.
@@ -60,14 +65,17 @@ Every non-trivial plan also includes:
 For large work, write all sub-plans before requesting approval. Each sub-plan
 keeps the same status and evidence discipline while staying within one phase.
 
-## 3. Wait For Approval
+## 3. Confirm Scope Authorization
 
-Mark a new plan `Draft` and stop before implementation. Tell the user where the
-plan is and request approval. After approval, mark it `Approved` or `In Progress`
-and follow the approved scope.
+Reuse existing explicit task authorization or plan approval for routine scoped
+edits, tests, accepted remediation, and known managed deployment; do not ask again
+per file or action. Follow the authoritative AGENTS.md safety and dependency rules.
+An audit-only request does not authorize implementation.
 
-If reality materially diverges from the approved plan, pause, explain the gap, and
-obtain updated approval before expanding the design.
+When authorization is missing, mark the plan `Draft`, present it, and wait for
+approval before implementation. Otherwise record the existing approval and follow
+the approved scope. If reality materially diverges, clarify and obtain updated
+approval before expanding the design.
 
 ## 4. Goal Continuity When Available
 
@@ -86,11 +94,11 @@ handoffs, include conditional goal continuity in the plan:
 - A revision requires the expected current revision and clears current
   acceptance while preserving audit history. Requirement IDs must not be
   reused for unrelated work.
-- Human-readable progress remains in the existing parent-owned
-  `plans/plan.md` Progress section. At meaningful phase boundaries, the parent
-  records the current goal ID/revision, evidence references, related
-  branch-owned jobs where relevant, blockers, and next steps. Goal tools and
-  context hooks never write the plan or a separate todo file.
+- Plans own design, scope, acceptance, key decisions, and approval. Runtime goal
+  and job records own execution status and accepted evidence. At meaningful
+  checkpoints, reference the goal ID/revision and relevant runtime evidence,
+  blockers, or decisions without mirroring every job, status, or counter.
+  Goal tools and context hooks never write the plan or a separate todo file.
 - Direct and strict/delegated mode changes retain branch goal state; goal use
   does not itself launch a child or alter delegation guards.
 
@@ -112,5 +120,7 @@ and budget apply.
 
 Update the status when the plan meaningfully changes state. Do not mark it
 `Completed` until its explicit exit criteria, including any parent-owned review or
-rollout check stated in the plan, have evidence. Keep a paused or partially
+rollout check stated in the plan, have evidence. Unrun required checks remain
+explicit gaps; avoid redundant full-suite loops without changes or failures.
+Keep a paused or partially
 executed plan available for the next session rather than deleting it.

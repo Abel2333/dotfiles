@@ -18,14 +18,322 @@ Startup and lifecycle control use separate fixed tools:
 | `subagent_start_many` | Root `tasks` array with one or two scout or reviewer items | Ordinary read-only parallel work; no binding. |
 | `subagent_start_bound` | One root task plus required `goalBinding` | Requires an active goal, matching revision, and assigned requirement IDs. |
 | `subagent_start_many_bound` | Root `tasks` array with one or two scout or reviewer items, each with required `goalBinding` | Bound read-only parallel work. |
+| `subagent_followup` | Root `jobId`, new `task`, and `summary` | Unbound; accepts an owned completed unbound scout/research, reviewer/research or implementer/project source. |
+| `subagent_followup_bound` | Root `jobId`, new `task`, `summary`, and required fresh `goalBinding` | Validates the active goal anew; accepts eligible ordinary or bound completed sources. |
+| `subagent_resume` | Root `jobId`, fresh `task`, and `summary` | Unbound; accepts an owned, confirmed interrupted unbound source. |
+| `subagent_resume_bound` | Root `jobId`, fresh `task`, `summary`, and fresh `goalBinding` | Requires current goal authority independently of any historical binding or acceptance. |
 
 Every startup root is closed: a single tool cannot carry `tasks`, a many-tool
 cannot carry top-level task fields, ordinary tools cannot carry a binding, and
-bound tools do not infer or repair one. Each task has an explicit `model`.
+bound tools do not infer or repair one. Each fresh startup task has an explicit
+`model`; follow-up and resume tools inherit the verified exact source model.
 
 `subagent` is lifecycle-only: `status`, `wait`, `wait_many`, `result`, `abort`,
 `list`, `authorize`, and `stats`. It does not accept startup task fields or
 `action: "start"`. Use `role` to filter a lifecycle `list` request.
+
+## Cooperative Interruption
+
+Use `subagent_interrupt({"jobId":"owned-job-id"})` for a new-capability job of
+any of the four roles. The only field is `jobId`, an exact owned ID or unique
+owned prefix on the current branch. Stop authorization does not require the
+job's frozen goal revision to remain current. Interrupt receipts do not create
+launch ownership or accept evidence. Identical retries observe the retained
+request; they never start replacement work.
+
+| Receipt state | Meaning |
+| --- | --- |
+| `requested` | The shared stop gate is durably closed before the request returns. |
+| `acknowledged` | Correlated RPC `clear_queue` and `abort` returned idle acknowledgement; process stop is still pending. |
+| `stopped` | Supervised Pi and registered tool groups have been verified quiescent. |
+| `unconfirmed` | A deadline, damaged identity, unresolved preflight, or surviving group prevents stop proof; protection stays in place. |
+
+Receipts retain the last evidence, acknowledgement kind, method and reason.
+Status/result expose the receipt and managed execution proof independently of
+job labels. `aborted`, `orphaned`, EOF and an RPC ACK alone never prove stop.
+The supervisor has a bounded cancellation command path independent of a pending
+prompt. It clears queues, aborts, accounts for late input/preflight responses,
+then repeats cancellation and verifies idle state before closing stdin. The
+cooperative deadline is 30 seconds; expiry never sends a termination signal.
+Use the existing explicit `subagent` `abort` action for verified SIGTERM/SIGKILL
+fallback. Legacy jobs without the capability reject cooperative requests.
+
+The shared stop gate orders execution admission and approval publication and
+consumption. RPC implementers retain bound parent-mediated file approval even
+though RPC reports `hasUI=true`. Other delegated roles gain no approval rights;
+generic RPC dialogs are cancelled. Late allows and cancelled waits cannot revive
+pending writes. Already-started operations may leave partial files. No automatic
+rollback, scratch deletion, worktree deletion, replay, or resume is performed.
+Natural completion that wins the gate keeps its successful output. Interrupted
+jobs are ineligible for completed follow-up.
+
+Bash uses Pi's supported operations interface and a gated group guardian. Its
+identity is registered before a user command can run; the guardian stays until
+ordinary descendants stop, including after the command shell exits. Command,
+cwd, environment, output and timeout behavior are retained. As in Pi's local
+Bash backend, a tool AbortSignal or timeout kills its verified group; that native
+tool cancellation is separate from escalating an unresponsive RPC runtime.
+Managed execution records cap at 4096 per job and fail closed at capacity.
+
+Lease release, status reconciliation, workspace cleanup and parent write guards
+all consult managed execution proof. Unknown, reused or foreign identities are
+never signalled or accepted as stopped. Orphan recovery may terminate verified
+owned groups and clean leases, but never restarts work. A cleanup error is
+reported separately from stop failure. This Linux `/proc` proof covers supervised
+Pi and registered ordinary shell process groups. Deliberate `setsid`/double-fork
+escapes, independently managed services and whole-host process state are outside
+its guarantee. Extensions are trusted code, not a sandbox.
+
+## Running Scout Messages
+
+Use `subagent_send` to supplement a running scout's frozen assignment:
+
+```json
+{
+  "jobId": "owned-running-job-id",
+  "messageId": "cache-correction-1",
+  "message": "Check the invalidation path for renamed cache keys as well."
+}
+```
+
+This is a closed tool with exactly those three fields. The ID may be an exact
+owned job ID or unique owned prefix. New messages require a current-branch launch
+result, scout/research role, verified live RPC execution and open admission.
+Queued, closing, terminal, foreign, unverified, old JSON jobs and other roles
+reject new messages. Ordinary jobs never inspect goal state. A bound job requires
+its original goal ID, revision and assigned requirements still to match the
+current active goal. Authorization is checked again inside the admission gate
+after asynchronous preparation. A later goal revision does not withdraw messages
+already admitted. Messages cannot replace the task, change model/workspace/goal
+binding, create launch ownership, or accept evidence.
+
+| Receipt field | Observed meaning |
+| --- | --- |
+| `progress: accepted` | The private mailbox durably admitted the message. |
+| `ack: started/queued/handled` | Pi's correlated prompt preflight disposition; not delivery or processing. A handled prompt was consumed by an input handler. |
+| `progress: delivered` | A user `message_start` exactly matched the generated marker and full canonical envelope content. |
+| `progress: processed` | After delivery, a subsequent assistant turn started and successfully ended. |
+| `outcome: failed/unknown` | Processing failed, or evidence was incomplete. `progress` retains the last confirmed stage. |
+
+Processed does not prove semantic obedience or that extensions left provider
+context unchanged. A paused tool delays steering until the next valid turn
+boundary; sending is not an interrupt. Transformed input, missing correlation,
+provider errors and aborts never imply processing. An observed failed associated
+turn keeps its failed receipt even if Pi later retries that context successfully.
+Compaction and retry events alone do not advance receipts; this conservative
+runtime evidence is separate from transport replay and model obedience. A body
+beginning with `/` is wrapped as ordinary text, so it cannot directly invoke an
+extension command.
+
+Each job retains at most 32 messages, each body at most 16 KiB of valid UTF-8,
+and at most 1 MiB of serialized ledger data. IDs use 1-128 ASCII letters, digits
+or hyphens, starting with a letter or digit. Capacity overflow rejects without
+evicting idempotency records. Same ID and exact body return the existing receipt
+without another dispatch; different bodies reject. An identical retry remains a
+read-only observation after close, terminal state or a goal revision, provided
+the source is still owned on this branch. Distinct IDs with identical bodies have
+separate envelopes, ordinals and receipts. New IDs never reopen a job.
+
+The private mailbox is independent of activity-log compaction. Admission and
+closing share a cross-process lease; the supervisor closes admission, drains all
+prior admissions, confirms settled/idle state with no pending commands or queues,
+and only then closes stdin. It reads stdout through process close. An admitted
+message whose preflight finishes after an earlier run settles can start another
+run within the same still-active job. The dispatch intent is persisted before
+writing to the pipe: a crash between intent, pipe write and ACK remains unknown,
+with no automatic replay or restart. Persistence covers process crashes, not
+power-loss durability or exactly-once delivery. If a stable settled state still
+reports queued work with no active run, compaction or pending command, execution
+fails explicitly and resolves outstanding receipts conservatively. This guards
+abnormal or incompatible runtime states; it never resumes or replays the queue.
+Unchanged active polling uses a file-change hint to avoid opening the ledger or
+acquiring its lease. Every dispatch and close decision still reads under the
+shared lease, and polling continues to detect later admissions.
+
+All new launches and continuation forks use installed Pi RPC under
+the existing supervisor. Supplemental messages remain scout/research-only. `get_state`
+verifies session/path/readiness and freezes the actual model/thinking selected by
+the existing CLI rules. PID start tokens, supervisor handshake and the frozen job
+environment verify RPC process ownership even when Pi rewrites its process title.
+All answering UI requests are cancelled; notifications grant no authority.
+`subagent_send` is excluded and guarded in every child.
+
+Status and result include bounded receipt summaries without bodies. Compact
+lines show totals, failed/unknown counts and the newest two receipt IDs; use
+`subagent` with `action: "result", view: "full"` for all retained public receipts,
+including older failures. Explicit status detail also retains all receipts.
+An invalid, missing or unsafe RPC mailbox appears as messaging metadata
+`unavailable`; retained job status/output and goal audits remain readable, while
+new sends fail closed. Unavailable metadata contains no raw parse errors or
+message bodies and does not repeatedly wake a wait.
+
+`wait` and `wait_many` wake for message or interruption receipt progress newer than their own initial baseline,
+including ACK or failed/unknown outcomes. Repeating a wait does not repeatedly
+wake for the same receipt. Existing terminal, approval and cancellation behavior
+and 300/600-second defaults remain intact. There is no generic RPC passthrough,
+team platform, writable-role messaging or long-lived idle worker.
+
+## Completed Follow-Up
+
+Call `subagent_followup` after an owned scout/research, reviewer/research or
+implementer/project job has normally completed on the current parent branch:
+
+```json
+{
+  "jobId": "owned-source-job-id",
+  "task": "Explain how the cache invalidation affects the function you inspected.",
+  "summary": "Clarify cache invalidation"
+}
+```
+
+`jobId` is a full retained ID or unique prefix among this branch's owned jobs.
+Neither follow-up tool accepts session paths, role/model/thinking overrides,
+workspace changes, batches, or running-agent messages. Completed feasibility is
+not supported. Every source requires verified inactive execution; new completed
+reviewer/research and implementer/project sources additionally require RPC
+capability, a closed valid normal-completion stop seal with no interruption,
+inactive actual PID/start-token pairs, released source leases/control ownership,
+and matching frozen launch and RPC identity. Validation reads source records
+without reconciling them, recovering stale leases or manufacturing stop proof.
+Lifecycle lookups do not establish branch ownership. All eight launch tools are
+excluded from every child, alongside lifecycle and goal tools.
+
+The runner validates canonical retained storage and workspace, a single regular
+v3 session with matching identity/cwd, bounded history (16 MiB and 50,000 entries),
+and unambiguous actual model/thinking metadata. The canonical cwd may be the
+source root or a descendant directory within that repository, and remains frozen
+unchanged. The recorded source root must equal the workspace resolver's actual
+Git repository root (or cwd outside Git); containment alone does not authorize a
+broader root such as `/`. Unsupported legacy histories,
+missing or malformed sessions, unavailable exact models, and escaped paths fail
+explicitly. It copies the validated bytes into a private read-only snapshot and
+uses installed Pi's `--fork`, `--session-id`, and `--session-dir` to create a new
+job/session. It rechecks source and branch authorization after asynchronous
+preparation, before dispatch. The original job, session, live output, activity,
+and result are preserved. Successful dispatch commits ownership: cancellation or
+branch/goal changes afterward preserve the successful retained launch receipt.
+A failed goal association is reported in receipt notes. Before dispatch, changed
+authority rejects and releases only new resources.
+
+Legacy completed scouts retain their existing JSON parsing, `trimEnd`, missing
+final newline, content and regular-file hardlink tolerance. New completed roles
+use the [strict resume history checks](#resume-after-confirmed-interruption), plus
+a final active normally completed assistant answer from the source execution.
+Strict interrupted history still permits supported aborted/error and user-only
+endings. Shared safe file reading, content shapes, official Pi projection and
+provenance hashing do not merge these eligibility policies.
+
+Follow-up is a fresh assignment. Reviewers remain static/read-only and inspect
+current files; old verdicts and test evidence are background. Implementers need
+fresh approved scope or accepted remediation IDs, task-safety checks and project
+confirmation, and acquire fresh canonical writer/capacity leases without stale
+ownership recovery. Both new completed roles use bounded current workspace
+observations and recheck source, workspace, branch, exact model/thinking, goal
+binding and new lease ownership immediately before dispatch. Dirty/current work
+is preserved; no reset, stash or recreation is performed. Pending follow-ups
+protect parent writes and executable checks as an unknown role until a retained
+launch establishes the role. Actual active scouts remain independent/read-only.
+Historical tools are never replayed; every fork has a new runtime, approval owner,
+control directory and session.
+
+For goal work, call `subagent_followup_bound` with the same three fields and a
+fresh `goalBinding` in the format below under [Delegated Workflow](#delegated-workflow).
+The binding must match the current active goal and revision, even if the source
+was already bound or accepted. The new assignment and runtime binding override
+historical task instructions; old evidence and dispositions remain unchanged.
+The new result requires independent parent acceptance. Follow-up request context
+defensively removes any historical custom goal reminders before adding the fresh
+frozen assignment reminder. Normal reminders are request-local and are not
+persisted; this filtering also handles histories that contain custom copies.
+
+Optional versioned `continuation` job metadata records the source IDs, inherited
+entry count, final inherited entry ID, and history digest. Result extraction and
+metrics fallback verify that boundary and exclude inherited answers, turns, and
+tokens. Failure before a new answer cannot return the old answer. Live accounting
+uses only new execution events. Metrics expose bounded provenance without transcript
+content. Older jobs without continuation metadata keep their existing behavior.
+A session fork restores model context, not Python kernel memory, processes, or
+external state. After source deployment, the parent must reload Pi before these
+new tools become callable; offline tests do not constitute a live smoke test.
+
+## Resume After Confirmed Interruption
+
+Use `subagent_resume` for a new assignment after an owned job was explicitly
+interrupted and confirmed stopped:
+
+```json
+{
+  "jobId": "owned-interrupted-job-id",
+  "task": "Inspect the current partial changes, finish the approved fix, and rerun its verification.",
+  "summary": "Finish interrupted fix"
+}
+```
+
+Use `subagent_resume_bound` with those fields plus a fresh current `goalBinding`
+for goal work. Ordinary resume accepts only unbound sources and never reads goal
+state. Bound resume can use ordinary or bound sources; old evidence, acceptance,
+approvals, reviewer conclusions and test results remain historical. Both tools
+are launches for ownership, statistics and goal association. Pending resumes
+protect parent effects as an unknown role until their launch result resolves.
+Every child excludes both tools.
+
+Supported pairs are scout/research, reviewer/research, implementer/project, and
+feasibility/research, scratch or worktree. The verified source fixes role, model,
+thinking, mode, cwd and writable root. Public requests cannot override them or
+supply session paths. Eligibility requires a retained successful launch result on
+the current parent branch, an aborted source with an explicit stopped interruption
+receipt, a valid closed stop seal, verified inactive execution and released source
+leases. Resume does not reconcile the source, recover stale ownership or create a
+stop seal. Legacy, missing and ambiguous metadata reject. Completed follow-up
+uses separate normal-completion eligibility; legacy scout compatibility is
+preserved.
+
+Strict JSONL validation precedes Pi's tolerant loader: at most 16 MiB, 50,000
+entries and 4 MiB per record, valid UTF-8, complete newline-terminated records,
+valid tree references and finalized messages. Pi's official projection supplies
+active ancestry, compaction and context edits. Effective tool calls must have
+exactly one correctly named result before another turn. Missing, duplicate,
+orphaned and mismatched results reject; no checkpoint, fabricated outcome or
+provider-generated "No result provided" repairs history. Finalized aborted/error
+assistants without effective tool calls and user-only interruptions with exact
+frozen RPC identity are supported. Providers may omit aborted/error partial text
+and thinking; raw retained history remains intact. Aborted/error assistants with
+effective tool calls reject because provider conversion would omit the call.
+
+A new job receives private runtime, approval and control files and uses official
+`--fork` with a new session ID. The original source files remain unchanged. Prefix
+provenance excludes inherited output and usage even if startup fails. The fresh
+prompt starts new work; historical tool calls are never automatically executed.
+Repeated resume can reuse the original workspace creator record through multiple
+interrupted descendants.
+
+Project writers repeat task-safety and interactive project confirmation, then
+reacquire canonical writer and capacity leases. Feasibility reacquires its
+exclusive lease; scratch/worktree reuse also holds the registered workspace's
+lifecycle lease, and worktrees acquire canonical writer protection. Existing
+scratch/worktree directories and relative cwd must match registry, frozen launch
+and actual filesystem/Git identities. Preparation failure releases new resources
+without deleting borrowed work. Cleanup and pruning cannot pass active reuse.
+Missing workspaces are never recreated, and resume never checks out HEAD, resets,
+stashes or reapplies patches.
+
+Dispatch compares bounded observations of the **current** workspace: canonical
+repository/worktree/common-directory identity, HEAD, index hash, status and
+no-follow metadata of changed/untracked paths; scratch uses registered-directory
+identity and bounded artifact metadata. Git observations cap command output at
+1 MiB and index bytes at 8 MiB; changed paths and scratch artifacts cap at 4096.
+Unsupported encodings, bounds, redirects and special files reject. These checks
+collect no raw diffs or file-content snapshots. They do not establish equality
+with interruption-time files, observe all ignored content, follow symlinks, or
+control external editors. The new worker must inspect current files and rerun
+relevant verification. Read-only scout and static reviewer policies still apply.
+Branch ownership, source/control/history, model, goal, workspace and newly
+acquired lease ownership are rechecked after asynchronous preparation before
+supervisor dispatch.
+
+Python kernel memory, processes and external state are not restored. Deployment,
+reload and live-provider validation remain parent-controlled; installed-Pi tests
+with offline providers verify the fork/RPC protocol only.
 
 ## Optional Thinking
 
@@ -45,7 +353,7 @@ are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
 ```
 
 The child receives `--thinking <level>` only when this field is supplied, before
-its initial `Task:` argument. Omitting it leaves model suffix behavior and the
+the initial task is sent through RPC `prompt` for every role. Omitting thinking leaves model suffix behavior and the
 selected model's existing default unchanged. The requested override is retained
 as optional job metadata; older jobs without it remain readable.
 
@@ -110,7 +418,9 @@ rules take precedence over an advisory. In particular, `.env` reads through
 
 ## Direct Workflow
 
-A direct task does not need a child job:
+A direct task does not need a child job or a goal. Use formal planning for material
+risk, design decisions, or undo cost; clear small authorized work may use inline
+scope and checks. When durable continuity is useful and the extension is loaded:
 
 1. Create a goal with the agreed objective, constraints, and stable requirement
    IDs.
@@ -189,6 +499,14 @@ revision removes it.
 
 ## Delegated Workflow
 
+Delegate for parallelism, context isolation, or independent review value, not
+complexity or file count alone. Implementers need approved scope and an
+implementation brief with acceptance criteria and checks. Existing explicit task
+authorization covers routine scoped edits, tests, accepted remediation, and known
+managed deployment without repeated per-file approval. Clarify missing
+authorization or material new scope; an audit-only request does not authorize
+implementation. The AGENTS.md safety and dependency rules remain authoritative.
+
 A goal-bound delegated task uses `subagent_start_bound`:
 
 ```json
@@ -224,8 +542,9 @@ The binding is validated against the active branch goal and frozen into:
   original task assignment.
 
 The role prompt remains a system prompt and the full task remains the initial
-user message. Root-goal revisions never rewrite a running child's snapshot, and
-there is no task-update channel for a running child.
+user message. Root-goal revisions never rewrite a running child's snapshot.
+Running RPC scouts accept supplemental messages only while the frozen binding
+still matches the active goal; messages cannot replace that binding or task.
 
 `subagent_start` and `subagent_start_many` are independent of goal state: they
 work with no goal or a completed goal and never attach a goal binding. Use one
@@ -236,10 +555,10 @@ After a related job reaches a terminal state, the parent retrieves its result
 and explicitly records a disposition of `accepted`, `rejected`, or
 `superseded` and, where appropriate, requirement evidence. A disposition alone
 does not satisfy a requirement. Job IDs are accepted only when a retained
-a retained successful fixed startup result on the current branch established
+a retained successful fixed launch result (including follow-up and resume) on the current branch established
 ownership. Historical retained `subagent` `action: "start"` results remain
 readable as ownership evidence, but lifecycle observations, historical
-`agent_goal` queries, and fixed goal mutation results do not establish ownership.
+`agent_goal` queries, fixed goal mutation results and send receipts do not establish ownership.
 
 When evidence comes from a child dispatched on an older goal revision, use
 `agent_goal_reaccept` after reviewing the terminal result against the current
@@ -283,38 +602,84 @@ reminder.
 
 ## Parent-Owned Progress
 
-The runtime goal record is task context and evidence tracking. It never writes
-`plans/plan.md`, a todo file, or any shared checklist. The parent updates the
-existing plan's `Progress` section at meaningful phase boundaries, including
-the goal ID/revision, evidence references, related branch-owned jobs, blockers,
-and next steps. A plan checklist does not silently accept a runtime
-requirement.
+Plans own design, scope, acceptance, key decisions, and approval. Runtime goal
+and job records own execution status and accepted evidence; they never write
+`plans/plan.md`, a todo file, or a shared checklist. The parent references runtime
+records at meaningful plan checkpoints without mirroring every job, status, or
+counter. A plan checklist does not silently accept a runtime requirement.
 
 ## Strict Workflow Boundaries
 
-In strict mode, the parent may update only Markdown plan metadata below a
-`plans/` directory inside the current worktree. This includes nested plugin
-plans such as `dot_pi/agent/extensions/multi-agent/plans/plan.md`. Source,
-configuration, non-Markdown, external, and symlink-redirected paths are not
-parent metadata and remain protected while a child is active.
+In strict mode, parent reads, searches, and bounded static inspection remain
+available during delegation through the independent security gate. Active
+implementers and reviewers exclude parent project writes and executable checks
+to protect the shared workspace. Tests may write artifacts, so they are not
+read-only inspection. Active scouts do not exclude independent parent work.
+Active feasibility work permits independent writes only when it is research-only
+or its scratch/worktree root is known to be disjoint; overlapping roots or
+unproven isolation retain the conflict. Pending non-scout starts, including
+feasibility and unknown roles, exclude effects until their start results resolve.
+Conflict reasons include known job IDs and pending tool-call IDs. Await a pending
+start result to obtain its job ID, then use `wait` or `wait_many` to observe
+completion, or `authorize` when that job needs approval.
 
-After a delegated result, the parent may run bounded final checks without using
-a broad exploration slot: `sha256sum` for up to eight relative paths, `cmp`
-(with optional `-s`) for two relative paths, `git diff --check` with optional
-relative paths, and `node --check` for one relative path. Chaining, pipes,
-redirection, substitution, arbitrary Node or Python execution, and writes stay
-blocked. Reviewers inspect the implementation and recorded verification evidence
-read-only; implementers run the plan's executable checks.
+Parent-owned Markdown metadata below an in-worktree `plans/` directory remains
+readable and writable, including nested plugin plans. Non-Markdown files,
+external paths, and symlink redirects do not qualify for the metadata exemption.
+
+Completed, failed, aborted, and orphaned labels release workflow restrictions
+only when execution is inactive. Live or unverified processes and registered
+execution groups still protect the workspace; retained changes, failure records, and
+actual resource leases are preserved. `/agent-mode direct` bypasses the parent
+orchestration guard only, not the independent security gate or child boundaries.
+
+After four successful post-result inspection calls, the next inspection result
+may carry one advisory to reuse delegated evidence or request a targeted scout.
+This is not a hard limit: inspection remains available. The advisory is bounded
+to one per user turn, ignores denied/error results and plan metadata, and never
+starts an extra model turn or emits log-driven reminders. Static final checks
+also do not consume its budget: bounded `sha256sum`, `cmp`, `git diff --check`,
+and `node --check` commands. Implementers self-test; reviewers remain
+static/read-only and identify verification gaps. The parent owns delivery and
+independently executes key final acceptance checks on the final working tree,
+including uncommitted changes, after all workspace conflicts described above
+have cleared. Child logs are evidence, not parent execution. Unrun required
+checks remain explicit gaps. Avoid redundant full-suite loops without changes
+or failures.
+
+## Observation Waits
+
+`wait` and `wait_many` default to 300 seconds for every role. Explicit finite
+nonnegative `waitSeconds` values are honored, including `0` for an immediate
+snapshot. `stallSeconds` independently defaults to 600 seconds for every role;
+explicit finite nonnegative values are honored and `0` disables inactivity return.
+Neither observation expiry nor cancellation aborts a child.
+
+Approval requests, new receipt progress and terminal states return promptly. `wait_many` returns when
+a selected job newly completes, fails, aborts, or becomes orphaned, even while
+another job is running. A terminal subset already present at the start of a
+new observation does not repeatedly wake it; all-terminal snapshots still return
+immediately. The existing shared refresh loop performs observation without a
+persistent messaging service or child execution timeout.
 
 ## Verification
 
 Run these source-path checks without live provider calls:
 
 ```nu
+with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/resume.test.mjs dot_pi/agent/extensions/multi-agent/test/resume-history.test.mjs dot_pi/agent/extensions/multi-agent/test/resume-workspace.test.mjs dot_pi/agent/extensions/multi-agent/test/resume-rpc.test.mjs }
+node --check dot_pi/agent/extensions/multi-agent/control.mjs
+node --check dot_pi/agent/extensions/multi-agent/execution.mjs
+node --check dot_pi/agent/extensions/multi-agent/execution-wrapper.mjs
+with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/interrupt.test.mjs dot_pi/agent/extensions/multi-agent/test/execution.test.mjs dot_pi/agent/extensions/security/test/approval.test.mjs }
+node --check dot_pi/agent/extensions/multi-agent/mailbox.mjs
+node --check dot_pi/agent/extensions/multi-agent/rpc-protocol.mjs
+node --check dot_pi/agent/extensions/multi-agent/scout-rpc.mjs
+with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/mailbox.test.mjs dot_pi/agent/extensions/multi-agent/test/rpc-protocol.test.mjs dot_pi/agent/extensions/multi-agent/test/scout-rpc.test.mjs dot_pi/agent/extensions/multi-agent/test/send.test.mjs }
 node --check dot_pi/agent/extensions/multi-agent/startup-contract.mjs
 node --check dot_pi/agent/extensions/multi-agent/goal-state.mjs
 node --check dot_pi/agent/extensions/multi-agent/goal-reminder.mjs
-with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/goal-api.test.mjs dot_pi/agent/extensions/multi-agent/test/goal-state.test.mjs dot_pi/agent/extensions/multi-agent/test/goal-integration.test.mjs dot_pi/agent/extensions/multi-agent/test/startup-contract.test.mjs dot_pi/agent/extensions/multi-agent/test/parent-guard.test.mjs dot_pi/agent/extensions/multi-agent/test/runtime.test.mjs dot_pi/agent/extensions/multi-agent/test/thinking.test.mjs }
+with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/followup.test.mjs dot_pi/agent/extensions/multi-agent/test/followup-contract.test.mjs dot_pi/agent/extensions/multi-agent/test/followup-completed.test.mjs dot_pi/agent/extensions/multi-agent/test/goal-api.test.mjs dot_pi/agent/extensions/multi-agent/test/goal-state.test.mjs dot_pi/agent/extensions/multi-agent/test/goal-integration.test.mjs dot_pi/agent/extensions/multi-agent/test/startup-contract.test.mjs dot_pi/agent/extensions/multi-agent/test/parent-guard.test.mjs dot_pi/agent/extensions/multi-agent/test/runtime.test.mjs dot_pi/agent/extensions/multi-agent/test/thinking.test.mjs }
 with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/*.test.mjs dot_pi/agent/extensions/security/test/*.test.mjs }
 ```
 

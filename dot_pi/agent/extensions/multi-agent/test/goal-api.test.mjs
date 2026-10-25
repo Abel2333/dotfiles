@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import test from "node:test";
+import { testChildEnv } from "./child-env.mjs";
 
 const EXTENSION_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const INDEX_PATH = path.join(EXTENSION_ROOT, "index.ts");
@@ -42,16 +43,11 @@ async function runDriver(root, source) {
     "pi",
     ["--no-extensions", "--extension", driver, "--list-models"],
     {
-      env: {
-        ...process.env,
+      env: testChildEnv({
         TMPDIR: "/tmp",
         PI_CODING_AGENT_DIR: path.join(root, "agent"),
         PI_OFFLINE: "1",
-        PI_MULTI_AGENT_ROLE: "",
-        PI_MULTI_AGENT_MODE: "",
-        PI_MULTI_AGENT_RUNTIME_ROOT: "",
-        PI_MULTI_AGENT_GOAL_CONTEXT_PATH: "",
-      },
+      }),
       encoding: "utf8",
       timeout: 30_000,
     },
@@ -272,12 +268,16 @@ fs.writeFileSync(output, JSON.stringify({
     "agent_goal_revise",
     "agent_goal_set",
     "subagent",
+    "subagent_followup",
+    "subagent_followup_bound",
+    "subagent_interrupt",
     "subagent_metrics",
+    "subagent_send",
     "subagent_start",
     "subagent_start_bound",
     "subagent_start_many",
     "subagent_start_many_bound",
-  ]);
+  ].concat(["subagent_resume", "subagent_resume_bound"]).sort());
   assert.deepEqual(result.registeredStrictEvidence.map((item) => item.name).sort(), result.toolNames);
   for (const item of result.registeredStrictEvidence) {
     assert.equal(item.rawObjectRoot, true, item.name);
@@ -359,7 +359,7 @@ fs.writeFileSync(output, JSON.stringify({
   }
   assert.equal(
     result.childExcluded,
-    "subagent,agent_goal,agent_goal_set,agent_goal_revise,agent_goal_record,agent_goal_reaccept,agent_goal_complete,agent_goal_abandon,subagent_start,subagent_start_many,subagent_start_bound,subagent_start_many_bound",
+    "subagent,agent_goal,agent_goal_set,agent_goal_revise,agent_goal_record,agent_goal_reaccept,agent_goal_complete,agent_goal_abandon,subagent_start,subagent_start_many,subagent_start_bound,subagent_start_many_bound,subagent_followup,subagent_followup_bound,subagent_resume,subagent_resume_bound,subagent_send,subagent_interrupt",
   );
 });
 
@@ -657,6 +657,10 @@ const childStartupTools = Object.fromEntries(await Promise.all([
   "subagent_start_many",
   "subagent_start_bound",
   "subagent_start_many_bound",
+  "subagent_followup",
+  "subagent_followup_bound",
+  "subagent_resume",
+  "subagent_resume_bound",
 ].map(async (name) => [
   name,
   await childHandler({ toolName: name, input: {} }, { cwd: root }),
@@ -724,12 +728,16 @@ fs.writeFileSync(output, JSON.stringify({
     "agent_goal_revise",
     "agent_goal_set",
     "subagent",
+    "subagent_followup",
+    "subagent_followup_bound",
+    "subagent_interrupt",
     "subagent_metrics",
+    "subagent_send",
     "subagent_start",
     "subagent_start_bound",
     "subagent_start_many",
     "subagent_start_many_bound",
-  ]);
+  ].concat(["subagent_resume", "subagent_resume_bound"]).sort());
   assert.equal(result.lifecycleSchema.required.includes("action"), true);
   assert.equal(result.lifecycleSchema.properties.action.enum.includes("start"), false);
   for (const field of ["agent", "task", "summary", "model", "thinking", "workspace", "goalBinding", "tasks"]) {
@@ -784,6 +792,6 @@ fs.writeFileSync(output, JSON.stringify({
   assert.equal(result.childTools.includes("agent_goal"), false);
   assert.equal(
     result.childExcluded,
-    "subagent,agent_goal,agent_goal_set,agent_goal_revise,agent_goal_record,agent_goal_reaccept,agent_goal_complete,agent_goal_abandon,subagent_start,subagent_start_many,subagent_start_bound,subagent_start_many_bound",
+    "subagent,agent_goal,agent_goal_set,agent_goal_revise,agent_goal_record,agent_goal_reaccept,agent_goal_complete,agent_goal_abandon,subagent_start,subagent_start_many,subagent_start_bound,subagent_start_many_bound,subagent_followup,subagent_followup_bound,subagent_resume,subagent_resume_bound,subagent_send,subagent_interrupt",
   );
 });

@@ -24,6 +24,30 @@ async function withTempLease(run) {
   }
 }
 
+test("lease acquisition retries a release between contention and owner inspection", async () => {
+  await withTempLease(async leasePath => {
+    const first = await acquireLease(leasePath, { name: "mailbox" });
+    const original = fs.promises.link;
+    let raced = false;
+    fs.promises.link = async (...args) => {
+      try { return await original(...args); }
+      catch (error) {
+        if (!raced && args[1] === leasePath && error.code === "EEXIST") {
+          raced = true;
+          await releaseLease(first);
+        }
+        throw error;
+      }
+    };
+    try {
+      const second = await acquireLease(leasePath, { name: "mailbox", waitMs: 1000 });
+      assert.equal(raced, true);
+      assert.notEqual(second.token, first.token);
+      await releaseLease(second);
+    } finally { fs.promises.link = original; }
+  });
+});
+
 test("lease acquisition is exclusive and token checked", async () => {
   await withTempLease(async (leasePath) => {
     const first = await acquireLease(leasePath, { name: "test", waitMs: 0 });

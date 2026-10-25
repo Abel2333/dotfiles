@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { initializeControl, withControl } from "../../multi-agent/control.mjs";
 import test from "node:test";
 import {
   createApprovalRequest,
@@ -35,6 +36,35 @@ async function createRequest(root, overrides = {}) {
     ...overrides,
   });
 }
+
+test("a ready allow cannot outrun an already-cancelled approval wait", async () => {
+  await withApprovalRoot(async root => {
+    const request = await createRequest(root);
+    await resolveApprovalRequest(root, request.id, request.jobId, "allow");
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(waitForApprovalResponse(root, request, controller.signal), /aborted/);
+  });
+});
+
+test("stop wins while allow consumption is waiting for the shared control boundary", async () => {
+  await withApprovalRoot(async dir => {
+    initializeControl(dir, "job-1");
+    const root = path.join(dir, "approvals");
+    const request = await createRequest(root);
+    await resolveApprovalRequest(root, request.id, request.jobId, "allow");
+    // The ready response is read asynchronously; close the durable gate before its consumption boundary.
+    let rejected;
+    await withControl(dir, control => {
+      const pending = waitForApprovalResponse(root, request);
+      rejected = assert.rejects(pending, /stop gate/);
+      control.admission = "closed";
+    });
+    await rejected;
+    await assert.rejects(createRequest(root), /stop gate/);
+    await assert.rejects(resolveApprovalRequest(root, request.id, request.jobId, "allow"), /stop gate/);
+  });
+});
 
 test("approval response is bound to one request, job, and input digest", async () => {
   await withApprovalRoot(async (root) => {

@@ -77,6 +77,7 @@ export interface PreparedWorkspace {
   writableRoot?: string;
   record?: WorkspaceRecord;
   lease?: LeaseHandle;
+  borrowed?: boolean;
 }
 
 export interface GoalBinding {
@@ -134,6 +135,15 @@ export interface JobLiveSnapshot {
   errorMessage?: string;
 }
 
+export interface ContinuationProvenance {
+  version: 1;
+  sourceJobId: string;
+  sourceSessionId: string;
+  inheritedEntries: number;
+  inheritedLeafId: string;
+  historySha256: string;
+}
+
 export interface SubagentJobRecord {
   version: 1;
   id: string;
@@ -160,6 +170,10 @@ export interface SubagentJobRecord {
   workspace?: WorkspaceRecord;
   leases?: LeaseReference[];
   goalBinding?: GoalBinding;
+  continuation?: ContinuationProvenance;
+  interruptCapability?: 1;
+  transport?: "rpc" | "json";
+  rpcIdentity?: { sessionId: string; sessionFile: string; provider: string; modelId: string; thinking: string };
 }
 
 export interface ProcessRecord {
@@ -169,10 +183,17 @@ export interface ProcessRecord {
   phase?: "launching" | "supervisor";
   childPid?: number;
   childStartToken?: string;
+  transport?: "rpc" | "json";
+  role?: AgentName;
+  mode?: WorkspaceMode;
+  rpcSessionId?: string;
   updatedAt: string;
 }
 
 export interface LaunchConfig {
+  transport?: "rpc" | "json";
+  initialPrompt?: string;
+  expectedIdentity?: { provider: string; modelId: string; thinking: string };
   jobId: string;
   command: string;
   args: string[];
@@ -180,7 +201,24 @@ export interface LaunchConfig {
   env: Record<string, string>;
 }
 
+export interface MessageReceipt {
+  messageId: string;
+  ordinal: number;
+  progress: "accepted" | "delivered" | "processed";
+  acceptedAt: string;
+  dispatchStartedAt?: string;
+  deliveredAt?: string;
+  processedAt?: string;
+  ack?: "started" | "queued" | "handled";
+  outcome?: "failed" | "unknown";
+  reason?: string;
+}
+
 export interface JobSnapshot {
+  execution?: { state: string; groups?: { id: string; state: string }[] };
+  interruption?: { state: string; method?: string; lastEvidence?: unknown; reason?: string; ackKind?: string; cleanupError?: string };
+  messaging?: { revision: number; admission: string; receipts: MessageReceipt[]; availability?: never }
+    | { availability: "unavailable"; admission: "unavailable"; receipts: []; revision?: never };
   job: SubagentJobRecord;
   live: JobLiveSnapshot;
   elapsedMs: number;
@@ -202,6 +240,8 @@ export interface JobResultSnapshot extends JobSnapshot {
 export type WaitObservationReason =
   | "terminal"
   | "pending-approval"
+  | "message-progress"
+  | "interrupt-progress"
   | "stall"
   | "deadline";
 

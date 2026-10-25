@@ -6,17 +6,18 @@
 - Replies: detailed but not verbose. Explain the "why" when it matters.
 
 ## Delegation
-- For non-trivial repository work, the parent session defaults to orchestrator
-  mode: delegate broad codebase reconnaissance, feasibility checks, approved
-  implementation, and independent review through subagent roles when available.
-- The parent owns user communication, planning, finding adjudication, narrow
-  verification, and final acceptance. Parent direct `read`/`bash` is for
-  repository instructions, targeted checks, and adjudication, never duplicating
-  broad exploration already delegated.
-- Direct execution is right for simple commands, single-file lookups, or
-  genuinely narrow tasks where delegation overhead exceeds value.
-- Load `delegated-delivery` for non-trivial multi-stage work. Scout and reviewer
-  may run before plan approval; implementer still needs an approved plan.
+- Delegate when parallelism, context isolation, or independent review adds value;
+  complexity or file count alone does not require delegation. Use direct work
+  when coordination costs exceed that value.
+- The parent owns delivery, user communication, planning, finding adjudication,
+  and final acceptance. Do not duplicate broad exploration already delegated.
+- Load `delegated-delivery` for bounded delegated work. Scout and reviewer may
+  run before implementation approval; implementers need approved scope and
+  implementation brief, which may be inline for clear small authorized work.
+- Use `plan-first` for material risk, design decisions, or undo cost. Plans own
+  design, scope, acceptance, key decisions, and approval; runtime records own
+  jobs, status, and accepted evidence. Reference them at meaningful checkpoints
+  without mirroring each job, status, or counter. Goal use remains conditional.
 
 ## Scripting
 - Prefer Bash for simple scripts (`#!/usr/bin/env bash`).
@@ -46,6 +47,11 @@
 
 ## After Code Changes
 - Run relevant tests and linters automatically after making changes.
+- Implementers self-test; reviewers remain static/read-only and identify gaps.
+  The parent independently executes key final acceptance checks on the final
+  working tree, including uncommitted changes, after active writer/reviewer
+  conflicts clear. Child logs are evidence, not parent execution. Report unrun
+  required checks explicitly; repeat full suites only for changes or failures.
 - Report failures clearly. Do not modify unrelated code merely to silence
   pre-existing failures.
 
@@ -71,12 +77,17 @@
   code review.
 
 ## File Changes
-- When the user has not explicitly requested a file modification, do not edit
-  files directly. You may ask whether to proceed, but you must not make the
-  change without confirmation.
+- Existing explicit task authorization or an approved plan covers routine scoped
+  edits, tests, accepted remediation, and known managed deployment without
+  repeated per-file approval. An audit-only request is not implementation authorization.
+  Clarify missing authorization or material new scope before editing. The Git,
+  Secrets, Destructive Operations, External Side Effects, Forbidden, and dependency
+  rules remain authoritative.
 - Preserve the existing style and avoid unrelated changes.
-- Ask before writing outside the active project unless the user has clearly
-  identified the target path.
+- The parent may apply already-authorized changes to the project's known managed
+  deployment targets. For other writes outside the active project, ask unless
+  the user has clearly identified the target path. Delegated writable-root
+  restrictions still apply; the parent owns deployment outside those roots.
 - Ask before adding or upgrading project dependencies unless explicitly
   requested.
 - Never write to one file from parallel operations. Serialize every write to

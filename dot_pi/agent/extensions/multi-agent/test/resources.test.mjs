@@ -87,10 +87,42 @@ function frontmatterLine(filePath, key) {
   return match[1].split("\n").find((line) => line.startsWith(`${key}:`));
 }
 
-test("source plans are ignored at the repository root", () => {
+test("RQ-002 source plans at the root and extension are excluded by chezmoi", async (t) => {
   const ignorePath = path.join(resolveSourceRoot(), CHEZMOI_IGNORE_FILENAME);
-  const patterns = fs.readFileSync(ignorePath, "utf8").split(/\r?\n/u);
-  assert.ok(patterns.includes("/plans/"));
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-ma-plan-ignore-"));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }));
+  const source = path.join(root, "source");
+  const destination = path.join(root, "destination");
+  const excluded = [
+    "plans/plan.md",
+    "plans/nested/evidence.md",
+    "dot_pi/agent/extensions/multi-agent/plans/plan.md",
+    "dot_pi/agent/extensions/multi-agent/plans/nested/evidence.md",
+  ];
+  const managed = [
+    "runtime.mjs",
+    "dot_pi/agent/extensions/multi-agent/parent-guard.mjs",
+    "dot_pi/agent/extensions/multi-agent/test/resources.test.mjs",
+    "dot_pi/agent/extensions/other/plans/managed.md",
+  ];
+  for (const relative of [...excluded, ...managed]) {
+    const filePath = path.join(source, relative);
+    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.promises.writeFile(filePath, "fixture\n");
+  }
+  await fs.promises.copyFile(ignorePath, path.join(source, CHEZMOI_IGNORE_FILENAME));
+  await fs.promises.mkdir(destination);
+  const config = path.join(root, "chezmoi.json");
+  await fs.promises.writeFile(config, "{}\n");
+  const result = spawnSync("chezmoi", [
+    "--config", config, "--source", source, "--destination", destination,
+    "--cache", path.join(root, "cache"), "--persistent-state", path.join(root, "state.boltdb"),
+    "--refresh-externals=never", "managed", "--include=files", "--path-style=relative",
+  ], { encoding: "utf8", timeout: 10000 });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const paths = result.stdout.trim().split(/\r?\n/u);
+  const targetPath = (relative) => relative.replace(/^dot_pi\//u, ".pi/");
+  assert.deepEqual(paths, managed.map(targetPath).sort(), "root and extension plans are excluded while adjacent runtime fixtures remain managed");
 });
 
 test("source skills and all four source-managed agents are discoverable", async (t) => {
@@ -158,6 +190,17 @@ fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({
   for (const agent of ["scout", "feasibility", "reviewer", "implementer"]) {
     const content = fs.readFileSync(path.join(AGENTS_PATH, `${agent}.md`), "utf8");
     assert.doesNotMatch(content, /^model:/mu);
+    assert.match(content, /`subagent_followup`/);
+    assert.match(content, /`subagent_followup_bound`/);
+    assert.match(content, /`subagent_resume`/);
+    assert.match(content, /`subagent_resume_bound`/);
+    if (agent === "feasibility") {
+      assert.match(content, /Fresh startup requires an explicit model; interrupted resume freezes the verified source model/);
+      assert.match(content, /Completed feasibility follow-up is unsupported/);
+    } else {
+      assert.match(content, /Fresh startup requires an explicit model; follow-up and resume freeze the verified source model/);
+      assert.match(content, /completed follow-up/i);
+    }
   }
   const testingDescription = frontmatterLine(
     path.join(SKILLS_PATH, "testing-and-comments", "SKILL.md"),
@@ -170,21 +213,18 @@ fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({
   );
 });
 
-test("global AGENTS and delegated-delivery expose the persistent delegation trigger", () => {
+test("workflow guidance assigns value-based delegation and parent acceptance", () => {
   const agents = flatten(
     fs.readFileSync(path.join(AGENT_ROOT, "AGENTS.md"), "utf8"),
   );
   assert.match(agents, /## Delegation/u);
-  assert.ok(agents.includes("defaults to orchestrator mode"));
-  assert.ok(agents.includes("broad codebase reconnaissance"));
-  assert.ok(
-    agents.includes("never duplicating broad exploration already delegated"),
-  );
-  assert.ok(agents.includes("genuinely narrow tasks"));
-  assert.ok(
-    agents.includes("Load `delegated-delivery` for non-trivial multi-stage work"),
-  );
-  assert.ok(agents.includes("implementer still needs an approved plan"));
+  assert.ok(agents.includes("parallelism, context isolation, or independent review"));
+  assert.ok(agents.includes("Do not duplicate broad exploration already delegated"));
+  assert.ok(agents.includes("complexity or file count alone"));
+  assert.ok(agents.includes("approved scope and implementation brief"));
+  assert.ok(agents.includes("parent independently executes key final acceptance checks"));
+  assert.ok(agents.includes("including uncommitted changes"));
+  assert.ok(agents.includes("audit-only request is not implementation authorization"));
 
   const skillPath = path.join(SKILLS_PATH, "delegated-delivery", "SKILL.md");
   const description = frontmatterLine(skillPath, "description");
@@ -195,7 +235,10 @@ test("global AGENTS and delegated-delivery expose the persistent delegation trig
   assert.ok(
     body.includes("Scout and reviewer roles may start before plan approval"),
   );
-  assert.ok(body.includes("implementer tasks require an approved plan"));
+  assert.ok(body.includes("approved scope and implementation brief"));
+  assert.ok(body.includes("parent independently executes key final acceptance checks"));
+  assert.ok(body.includes("Child logs are evidence, not parent execution"));
+  assert.ok(body.includes("Unrun required checks remain explicit gaps"));
 });
 
 function flatten(text) {

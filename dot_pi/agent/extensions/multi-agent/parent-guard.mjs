@@ -20,7 +20,7 @@ export const PARENT_GUARDED_TOOL_NAMES = new Set([
   "write",
 ]);
 
-/** Broad exploration calls allowed after a delegated result in one user turn. */
+/** Successful exploration results before a single advisory in one user turn. */
 export const EXPLORATION_BUDGET_LIMIT = 4;
 
 const EXPLORATION_TOOL_NAMES = new Set(["read", "grep", "find", "ls"]);
@@ -36,7 +36,6 @@ const SUPPORTED_ROLES = new Set([
   "reviewer",
   "implementer",
 ]);
-const WORKFLOW_ROLES = new Set(["reviewer", "implementer"]);
 const JOB_REFERENCE_ACTIONS = new Set([
   "start",
   "status",
@@ -60,7 +59,6 @@ const READ_ONLY_COMMANDS = new Set([
   "head",
   "tail",
   "sort",
-  "uniq",
   "cut",
   "realpath",
   "readlink",
@@ -96,27 +94,6 @@ const FIND_EXEC_FLAGS = new Set([
   "-fls",
 ]);
 const FD_EXEC_FLAGS = new Set(["-x", "--exec", "-X", "--exec-batch"]);
-const VERIFICATION_MODULES = new Set(["pytest", "mypy"]);
-const PACKAGE_SCRIPTS = new Set(["test", "lint", "typecheck"]);
-const PACKAGE_BINARIES = new Set(["vitest", "tsc"]);
-const NODE_EVAL_FLAGS = new Set([
-  "-e",
-  "--eval",
-  "-p",
-  "--print",
-  "-r",
-  "--require",
-  "--import",
-  "--loader",
-  "--experimental-loader",
-]);
-const TIMEOUT_VALUE_OPTIONS = new Set(["-s", "--signal", "-k", "--kill-after"]);
-const TIMEOUT_FLAGS = new Set([
-  "-v",
-  "--verbose",
-  "--foreground",
-  "--preserve-status",
-]);
 const MAX_FINAL_VERIFICATION_PATHS = 8;
 
 function asObject(value) {
@@ -144,7 +121,7 @@ function shellWords(segment) {
   );
 }
 
-function findGitSubcommand(words) {
+function findGitSubcommandIndex(words) {
   let index = 1;
   while (index < words.length) {
     const word = words[index];
@@ -162,9 +139,19 @@ function findGitSubcommand(words) {
       index += 1;
       continue;
     }
-    return word;
+    return index;
   }
   return undefined;
+}
+
+function beforeOptionTerminator(words) {
+  const end = words.indexOf("--");
+  return end < 0 ? words : words.slice(0, end);
+}
+
+function matchesLongOption(word, flag) {
+  const option = word.split("=")[0];
+  return option.startsWith("--") && option.length > 2 && flag.startsWith(option);
 }
 
 function hasGitSideEffectFlag(words) {
@@ -173,6 +160,7 @@ function hasGitSideEffectFlag(words) {
       GIT_SIDE_EFFECT_FLAGS.has(word) ||
       word.startsWith("--config-env=") ||
       word.startsWith("--output=") ||
+      matchesLongOption(word, "--output") ||
       (word.startsWith("-c") && word.length > 2 && !word.startsWith("--")),
   );
 }
@@ -187,7 +175,8 @@ function hasFdExecFlag(words) {
       FD_EXEC_FLAGS.has(word) ||
       word.startsWith("--exec=") ||
       word.startsWith("--exec-batch=") ||
-      (word.startsWith("-x") && word.length > 2),
+      (word.startsWith("-x") && word.length > 2) ||
+      (word.startsWith("-X") && word.length > 2),
   );
 }
 
@@ -222,6 +211,7 @@ function startRoles(toolName, input) {
   }
   const variant = startupToolVariant(toolName);
   if (!variant) return [];
+  if (variant.resume || variant.followup) return ["unknown"];
   return variant.many ? manyStartRoles(value) : singleStartRoles(value);
 }
 
@@ -270,8 +260,10 @@ function pendingStartCalls(entries) {
       if (call?.type !== "toolCall") continue;
       const id = asNonEmptyString(call.id);
       const roles = startRoles(call.name, call.arguments);
-      if (!id || roles.length === 0 || completed.has(id)) continue;
-      pending.push({ id, roles });
+      const isStart = isStartupToolName(call.name) ||
+        (call.name === LIFECYCLE_TOOL_NAME && detailAction(call.arguments) === "start");
+      if (!id || !isStart || completed.has(id)) continue;
+      pending.push({ id, roles: roles.length ? roles : ["unknown"] });
     }
   }
   return pending;
@@ -283,7 +275,15 @@ function snapshotJob(snapshot) {
   const agent = asNonEmptyString(job?.agent);
   const state = asNonEmptyString(job?.state);
   if (!id || !agent || !state || !SUPPORTED_ROLES.has(agent)) return undefined;
-  return { id, agent, state };
+  return {
+    id, agent, state,
+    mode: job.mode,
+    cwd: job.cwd,
+    executionActive: (snapshot.job?.interruptCapability && snapshot.execution?.state !== "stopped") || snapshot.processAlive === true || snapshot.childAlive === true ||
+      [snapshot.supervisorIdentity, snapshot.childIdentity].some(
+        (identity) => identity === "owned" || identity === "unverified",
+      ),
+  };
 }
 
 function jobSnapshots(details) {
@@ -295,35 +295,9 @@ function jobSnapshots(details) {
 
 function deriveDelegationState(jobs, pendingStarts, startedJobIds) {
   const activeJobs = jobs.filter(
-    (job) => !TERMINAL_JOB_STATES.has(job.state),
+    (job) => !TERMINAL_JOB_STATES.has(job.state) || job.executionActive,
   );
-  const workflowJobs = jobs.filter(
-    (job) => startedJobIds.has(job.id) && WORKFLOW_ROLES.has(job.agent),
-  );
-  const pendingWorkflowStarts = pendingStarts.filter((start) =>
-    start.roles.some((role) => WORKFLOW_ROLES.has(role)),
-  );
-  const implementers = jobs.filter(
-    (job) => startedJobIds.has(job.id) && job.agent === "implementer",
-  );
-  let lastCompletedImplementer = -1;
-  implementers.forEach((job, index) => {
-    if (job.state === "completed") lastCompletedImplementer = index;
-  });
-  const failedImplementerJobIds = implementers
-    .slice(lastCompletedImplementer + 1)
-    .filter((job) => job.state === "failed" || job.state === "orphaned")
-    .map((job) => job.id);
-
-  return {
-    jobs,
-    startedJobIds,
-    activeJobs,
-    pendingStarts,
-    workflowJobs,
-    pendingWorkflowStarts,
-    failedImplementerJobIds,
-  };
+  return { jobs, startedJobIds, activeJobs, pendingStarts };
 }
 
 /**
@@ -350,8 +324,8 @@ export function currentUserTurnEntries(entries) {
  *
  * Only jobs created by a retained start result establish branch ownership. This
  * prevents a status lookup for an unrelated session from changing a parent's tool
- * permissions. Implementer failures remain unresolved until a later implementer
- * completes, so the continuation lock survives later user messages.
+ * permissions. Terminal history does not retain workflow locks; live or
+ * unverified execution ownership still protects a workspace during cleanup.
  */
 export function collectBranchDelegation(entries) {
   const branch = Array.isArray(entries) ? entries : [];
@@ -459,7 +433,7 @@ function hasSymlinkPathSegment(root, target) {
 }
 
 /**
- * Report whether a write target is parent-owned workflow metadata.
+ * Report whether a read or write target is parent-owned workflow metadata.
  *
  * Only Markdown files below a plans directory are metadata. Existing symlinks
  * are rejected so a lexical in-worktree path cannot redirect a parent write.
@@ -506,7 +480,7 @@ export function isParentWorkflowMetadataPath(cwd, inputPath) {
 /** Return true for shell commands that are constrained to inspection only. */
 export function isReadOnlyBash(command) {
   if (typeof command !== "string" || !command.trim()) return false;
-  if (/\n|\r|>|<|`|\$\(|\$\{|(?<!&)&(?!&)|\(|\)/.test(command)) {
+  if (/[\n\r><`$\\#]|(?<!&)&(?!&)|\(|\)/.test(command)) {
     return false;
   }
 
@@ -515,13 +489,22 @@ export function isReadOnlyBash(command) {
 
   for (const segment of segments) {
     const words = shellWords(segment);
-    const executable = path.basename(words[0] ?? "");
+    const executable = words[0] ?? "";
     if (!READ_ONLY_COMMANDS.has(executable)) return false;
+    // The bounded parser does not interpret shell quote concatenation.
+    if (words.some((word) => /["']/.test(word))) return false;
     if (executable === "git") {
-      if (hasGitSideEffectFlag(words)) return false;
-      const subcommand = findGitSubcommand(words);
+      const subcommandIndex = findGitSubcommandIndex(words);
+      const subcommand = words[subcommandIndex];
       if (!subcommand || !READ_ONLY_GIT_COMMANDS.has(subcommand)) return false;
+      const args = words.slice(subcommandIndex + 1);
+      if (hasGitSideEffectFlag(words.slice(1, subcommandIndex)) ||
+          hasGitSideEffectFlag(beforeOptionTerminator(args))) return false;
+      if (subcommand === "grep" && args.some((word) =>
+        /^-[^-]*O/.test(word) || matchesLongOption(word, "--open-files-in-pager"))) return false;
     }
+    if (executable === "file" && words.slice(1).some((word) =>
+      /^-[^-]*C/.test(word) || matchesLongOption(word, "--compile"))) return false;
     if (executable === "find" && hasFindExecFlag(words)) return false;
     if (executable === "fd" && hasFdExecFlag(words)) return false;
     if (
@@ -532,95 +515,16 @@ export function isReadOnlyBash(command) {
     }
     if (
       executable === "sort" &&
-      words.some(
+      beforeOptionTerminator(words.slice(1)).some(
         (word) =>
-          word === "-o" || word === "--output" || word.startsWith("--output="),
+          /^-[^-]*o/.test(word) ||
+          ["--output", "--compress-program"].some((flag) => matchesLongOption(word, flag)),
       )
     ) {
       return false;
     }
   }
   return true;
-}
-
-function hasForbiddenVerificationFlag(words) {
-  return words.some(
-    (word) =>
-      word === "--fix" ||
-      word.startsWith("--fix=") ||
-      NODE_EVAL_FLAGS.has(word) ||
-      word.startsWith("--eval=") ||
-      word.startsWith("--print=") ||
-      word.startsWith("--require=") ||
-      word.startsWith("--import="),
-  );
-}
-
-function isPythonModuleInvocation(executable, args) {
-  return (
-    (executable === "python" || executable === "python3") &&
-    args[0] === "-m" &&
-    VERIFICATION_MODULES.has(args[1])
-  );
-}
-
-function isRuffInvocation(args) {
-  if (args[0] === "check") return true;
-  if (args[0] === "format") return args.includes("--check");
-  return false;
-}
-
-function isBareVerificationInvocation(words) {
-  if (words.length === 0) return false;
-  const executable = path.basename(words[0]);
-  const args = words.slice(1);
-  if (executable === "pytest" || executable === "mypy") return true;
-  if (executable === "ruff") return isRuffInvocation(args);
-  return isPythonModuleInvocation(executable, args);
-}
-
-function isUvInvocation(args) {
-  if (args[0] !== "run") return false;
-  let index = 1;
-  while (index < args.length) {
-    const word = args[index];
-    if (word === "--project") {
-      if (index + 1 >= args.length) return false;
-      index += 2;
-      continue;
-    }
-    if (word.startsWith("--project=")) {
-      index += 1;
-      continue;
-    }
-    break;
-  }
-  const inner = args.slice(index);
-  if (inner.length === 0) return false;
-  return isBareVerificationInvocation(inner);
-}
-
-function isPackageManagerInvocation(executable, args) {
-  const command = args.find((arg) => !arg.startsWith("-"));
-  if (command === undefined) return false;
-  if (executable === "npx") {
-    if (command === "vitest") return true;
-    if (command === "tsc") return args.includes("--noEmit");
-    return false;
-  }
-  if (command === "run") {
-    const script = args[args.indexOf(command) + 1];
-    if (PACKAGE_SCRIPTS.has(script)) return true;
-    if (PACKAGE_BINARIES.has(script)) {
-      return script === "vitest" ? true : args.includes("--noEmit");
-    }
-    return false;
-  }
-  if (PACKAGE_SCRIPTS.has(command)) return true;
-  if (PACKAGE_BINARIES.has(command)) {
-    return command === "vitest" ? true : args.includes("--noEmit");
-  }
-  return false;
 }
 
 function isBoundedWorkspacePath(value) {
@@ -680,92 +584,6 @@ function isFinalVerificationInvocation(words) {
   return isGitDiffCheckInvocation(words);
 }
 
-function isTestInvocation(words) {
-  if (words.length === 0) return false;
-  const executable = path.basename(words[0]);
-  const args = words.slice(1);
-  if (hasForbiddenVerificationFlag(args)) return false;
-  if (words[0] === "node" || words[0] === "bun") {
-    return args[0] === "--test" || isNodeCheckInvocation(args);
-  }
-  if (executable === "uv") return isUvInvocation(args);
-  if (
-    executable === "npm" ||
-    executable === "pnpm" ||
-    executable === "yarn" ||
-    executable === "npx"
-  ) {
-    return isPackageManagerInvocation(executable, args);
-  }
-  if (
-    executable === "pytest" ||
-    executable === "mypy" ||
-    executable === "ruff" ||
-    executable === "python" ||
-    executable === "python3"
-  ) {
-    return isBareVerificationInvocation(words);
-  }
-  if (executable === "cargo" || executable === "go") {
-    return args[0] === "test";
-  }
-  if (executable === "make" || executable === "just") {
-    return args[0] === "test";
-  }
-  return false;
-}
-
-function timeoutInnerWords(args) {
-  let index = 0;
-  while (index < args.length) {
-    const word = args[index];
-    if (!word.startsWith("-")) break;
-    if (TIMEOUT_VALUE_OPTIONS.has(word)) {
-      if (index + 1 >= args.length) return undefined;
-      index += 2;
-      continue;
-    }
-    if (word.startsWith("--signal=") || word.startsWith("--kill-after=")) {
-      index += 1;
-      continue;
-    }
-    if (TIMEOUT_FLAGS.has(word)) {
-      index += 1;
-      continue;
-    }
-    return undefined;
-  }
-  if (index >= args.length) return undefined;
-  if (!/^\d+(?:\.\d+)?[smhd]?$/.test(args[index])) return undefined;
-  const inner = args.slice(index + 1);
-  return inner.length ? inner : undefined;
-}
-
-function parseNarrowVerificationBash(command) {
-  if (typeof command !== "string" || !command.trim()) return undefined;
-  if (/[\n\r`<>()]/.test(command)) return undefined;
-  if (/\$\(|\$\{/.test(command)) return undefined;
-  if (/[|;]/.test(command)) return undefined;
-
-  const segments = command.split("&&");
-  const ampersands = (command.match(/&/g) ?? []).length;
-  if (segments.length > 2 || ampersands !== (segments.length - 1) * 2) {
-    return undefined;
-  }
-
-  let rest = command.trim();
-  const hasDirectoryChange = segments.length === 2;
-  if (hasDirectoryChange) {
-    const prefix = shellWords(segments[0].trim());
-    if (prefix.length !== 2 || prefix[0] !== "cd") return undefined;
-    rest = segments[1].trim();
-    if (!rest) return undefined;
-  }
-
-  const words = shellWords(rest);
-  return words.length === 0 ? undefined : { words, hasDirectoryChange };
-}
-
 /**
  * Return true for a bounded integrity or syntax check that cannot execute code.
  *
@@ -773,35 +591,9 @@ function parseNarrowVerificationBash(command) {
  * substitution, option forwarding, or unbounded path expansion support.
  */
 export function isFinalVerificationBash(command) {
-  const parsed = parseNarrowVerificationBash(command);
-  return Boolean(
-    parsed &&
-      !parsed.hasDirectoryChange &&
-      isFinalVerificationInvocation(parsed.words),
-  );
-}
-
-/**
- * Permit one narrow verification command, optionally prefixed by a single
- * `cd <dir> &&`, and `timeout` wrapping one test invocation.
- *
- * Any further chaining, piping, redirection, substitution, subshell, or
- * background syntax is rejected so a verification allowlist entry cannot
- * smuggle a second command.
- */
-export function isNarrowVerificationBash(command) {
-  const parsed = parseNarrowVerificationBash(command);
-  if (!parsed) return false;
-  const { words, hasDirectoryChange } = parsed;
-  const executable = path.basename(words[0]);
-  if (executable === "timeout") {
-    const inner = timeoutInnerWords(words.slice(1));
-    return inner !== undefined && isTestInvocation(inner);
-  }
-  return (
-    isTestInvocation(words) ||
-    (!hasDirectoryChange && isFinalVerificationInvocation(words))
-  );
+  if (typeof command !== "string" || !command.trim()) return false;
+  if (/[\n\r`<>()$\\|;&]/.test(command)) return false;
+  return isFinalVerificationInvocation(shellWords(command.trim()));
 }
 
 function activeJobLabels(state) {
@@ -815,51 +607,30 @@ function activeJobLabels(state) {
 
 function activeJobBlockReason(state) {
   return [
-    `Parent broad tool use is blocked while current-branch subagent job(s) are non-terminal: ${activeJobLabels(state).join(", ")}.`,
-    "Use subagent action=wait (wait_many for two jobs) to observe the work until it finishes; avoid repeated status polling and use status, result, or authorize only for snapshots, output, or approvals.",
+    `Parent writes and code execution are blocked by workspace conflicts: ${activeJobLabels(state).join(", ")}.`,
+    "Conflicts include an active shared workspace writer or reviewer, active feasibility work whose workspace isolation overlaps or is unproven, and pending non-scout or unknown starts.",
+    "Inspection and safe plans/ metadata remain available. For pending starts, await the start result to obtain a job ID. For known jobs, use subagent action=wait or wait_many to observe completion, or authorize for pending approvals.",
   ].join(" ");
 }
 
-function workflowBlockReason(state, toolName) {
-  const reviewerStarted = [
-    ...state.workflowJobs.map((job) => job.agent),
-    ...state.pendingWorkflowStarts.flatMap((start) => start.roles),
-  ].includes("reviewer");
-  let guidance;
-  if (state.failedImplementerJobIds.length) {
-    guidance = [
-      `Implementer job(s) ${state.failedImplementerJobIds.join(", ")} failed or became orphaned.`,
-      "Start a continuation implementer with the approved plan; parent project edits remain blocked.",
-    ].join(" ");
-  } else if (reviewerStarted) {
-    guidance = [
-      "Reviewer findings must be sent to a remediation implementer limited to parent-accepted Finding IDs;",
-      "parent project edits remain blocked.",
-    ].join(" ");
-  } else {
-    guidance = [
-      "Use a new implementer with the approved plan or a remediation implementer with only parent-accepted Finding IDs;",
-      "parent project edits remain blocked.",
-    ].join(" ");
+function conflictsWithParent(job, cwd) {
+  if (job.agent === "scout") return false;
+  if (job.agent === "reviewer" || job.agent === "implementer") return true;
+  if (job.mode === "research") return false;
+  // Isolated feasibility work is independent only when its writable root is
+  // known and disjoint. Missing metadata must not grant concurrent writes.
+  if (!["scratch", "worktree"].includes(job.mode) || !path.isAbsolute(job.cwd ?? "")) return true;
+  try {
+    const parentRoot = fs.realpathSync(cwd);
+    const childRoot = fs.realpathSync(job.cwd);
+    return pathInside(parentRoot, childRoot) || pathInside(childRoot, parentRoot);
+  } catch {
+    return true;
   }
-  return [
-    `Parent ${toolName} is blocked after a delegated implementation or review workflow started in this user turn.`,
-    guidance,
-    "Use /agent-mode direct only for an intentional user override.",
-  ].join(" ");
 }
 
-function explorationBlockReason() {
-  return [
-    `Parent broad exploration is blocked after a delegated result in this user turn (${EXPLORATION_BUDGET_LIMIT} direct broad calls allowed).`,
-    "Start a targeted scout with subagent_start (agent=scout) for deeper exploration,",
-    "or use narrow test/lint commands and plans/ updates directly.",
-  ].join(" ");
-}
-
-function terminalResultMarker(entries) {
+function terminalResultMarker(entries, ownedJobIds) {
   const branch = Array.isArray(entries) ? entries : [];
-  const ownedJobIds = new Set();
   let marker;
   for (let index = 0; index < branch.length; index += 1) {
     const entry = branch[index];
@@ -873,7 +644,8 @@ function terminalResultMarker(entries) {
     for (const job of jobSnapshots(message.details)) {
       if (startupResult) ownedJobIds.add(job.id);
       if (ownedJobIds.has(job.id) && TERMINAL_JOB_STATES.has(job.state)) {
-        marker = asNonEmptyString(asObject(entry)?.id) ?? `entry-${index}`;
+        // Keep one advisory window per user turn, even after repeated result reads.
+        marker ??= asNonEmptyString(asObject(entry)?.id) ?? `entry-${index}`;
       }
     }
   }
@@ -886,129 +658,66 @@ function explorationTargetsWorkflowMetadata(toolName, input, cwd) {
 }
 
 /**
- * Evaluate a parent tool call against current-branch delegation boundaries.
+ * Evaluate parent calls against active shared workspace conflicts.
  *
- * Direct mode is an explicit session-local user override. Delegated child
- * processes bypass parent boundaries through their environment. `resolveJob`
- * refreshes branch-owned snapshots against retained job state; `explorationBudget`
- * is a caller-owned counter shared across tool calls in the session.
+ * Options provide branch entries, cwd, mode, environment and an optional live
+ * job resolver. Return a block reason or undefined; never mutate jobs or leases.
+ * Direct mode and children bypass this orchestration guard, not security checks.
  */
 export async function evaluateParentToolCall(event, options = {}) {
   const {
-    branch = [],
-    cwd = process.cwd(),
-    mode = "strict",
-    env = process.env,
-    resolveJob,
-    explorationBudget,
+    branch = [], cwd = process.cwd(), mode = "strict", env = process.env, resolveJob,
   } = options;
   if (mode === "direct" || isChildMultiAgentProcess(env)) return undefined;
-
-  const toolName = typeof event?.toolName === "string" ? event.toolName : "";
+  const toolName = event?.toolName;
   const input = asObject(event?.input);
+  if (!PARENT_GUARDED_TOOL_NAMES.has(toolName)) return undefined;
+  if (EXPLORATION_TOOL_NAMES.has(toolName)) return undefined;
+  if ((toolName === "edit" || toolName === "write") &&
+      isParentWorkflowMetadataPath(cwd, input?.path)) return undefined;
+  if (toolName === "bash" &&
+      (isReadOnlyBash(input?.command) || isFinalVerificationBash(input?.command))) return undefined;
 
-  // Plans are parent-owned workflow metadata: they stay writable even while a
-  // delegated job is active, so this exemption precedes active-job blocking.
-  if (
-    (toolName === "edit" || toolName === "write") &&
-    isParentWorkflowMetadataPath(cwd, input?.path)
-  ) {
-    return undefined;
+  const state = await refreshBranchDelegation(collectBranchDelegation(branch), { resolveJob });
+  const conflicts = {
+    ...state,
+    activeJobs: state.activeJobs.filter((job) => conflictsWithParent(job, cwd)),
+    pendingStarts: state.pendingStarts.filter((start) =>
+      start.roles.some((role) => role !== "scout")),
+  };
+  if (conflicts.activeJobs.length || conflicts.pendingStarts.length) {
+    return { block: true, reason: activeJobBlockReason(conflicts), state: conflicts };
   }
-
-  const turnEntries = currentUserTurnEntries(branch);
-  const terminalMarker = terminalResultMarker(turnEntries);
-  const finalVerification =
-    toolName === "bash" && isFinalVerificationBash(input?.command);
-  const exploration =
-    EXPLORATION_TOOL_NAMES.has(toolName) ||
-    (toolName === "bash" &&
-      !finalVerification &&
-      isReadOnlyBash(input?.command));
-  let explorationSlot = 0;
-  if (
-    explorationBudget &&
-    terminalMarker !== undefined &&
-    exploration &&
-    !explorationTargetsWorkflowMetadata(toolName, input, cwd)
-  ) {
-    if (explorationBudget.marker !== terminalMarker) {
-      explorationBudget.marker = terminalMarker;
-      explorationBudget.used = 0;
-    }
-    explorationBudget.used += 1;
-    explorationSlot = explorationBudget.used;
-  }
-
-  const branchState = await refreshBranchDelegation(
-    collectBranchDelegation(branch),
-    { resolveJob },
-  );
-  const turnState = await refreshBranchDelegation(
-    collectBranchDelegation(turnEntries),
-    { resolveJob },
-  );
-
-  if (
-    PARENT_GUARDED_TOOL_NAMES.has(toolName) &&
-    (branchState.activeJobs.length > 0 || branchState.pendingStarts.length > 0)
-  ) {
-    return {
-      block: true,
-      reason: activeJobBlockReason(branchState),
-      state: branchState,
-    };
-  }
-
-  const failedImplementerJobIds = branchState.failedImplementerJobIds;
-  const workflowBlocked =
-    turnState.workflowJobs.length > 0 ||
-    turnState.pendingWorkflowStarts.length > 0 ||
-    failedImplementerJobIds.length > 0;
-  const workflowState = { ...turnState, failedImplementerJobIds };
-
-  if (toolName === "bash") {
-    if (finalVerification) return undefined;
-    if (isReadOnlyBash(input?.command)) {
-      return explorationSlot > EXPLORATION_BUDGET_LIMIT
-        ? { block: true, reason: explorationBlockReason(), state: workflowState }
-        : undefined;
-    }
-    if (isNarrowVerificationBash(input?.command)) return undefined;
-    return workflowBlocked
-      ? {
-          block: true,
-          reason: workflowBlockReason(workflowState, toolName),
-          state: workflowState,
-        }
-      : undefined;
-  }
-
-  if (toolName === "powershell" || toolName === "python") {
-    return workflowBlocked
-      ? {
-          block: true,
-          reason: workflowBlockReason(workflowState, toolName),
-          state: workflowState,
-        }
-      : undefined;
-  }
-
-  if (toolName === "edit" || toolName === "write") {
-    return workflowBlocked
-      ? {
-          block: true,
-          reason: workflowBlockReason(workflowState, toolName),
-          state: workflowState,
-        }
-      : undefined;
-  }
-
-  if (EXPLORATION_TOOL_NAMES.has(toolName)) {
-    return explorationSlot > EXPLORATION_BUDGET_LIMIT
-      ? { block: true, reason: explorationBlockReason(), state: workflowState }
-      : undefined;
-  }
-
   return undefined;
+}
+
+/**
+ * Count successful post-result inspection and return at most one advisory per turn.
+ *
+ * Accept a tool_result event and branch/cwd/mode/env options plus a caller-owned
+ * explorationBudget. Mutate only that bounded counter; errors (including denied
+ * calls), metadata and static final checks consume nothing. Return advisory text
+ * or undefined, without scheduling messages, turns, or log events.
+ */
+export function parentExplorationAdvisory(event, options = {}) {
+  const { branch = [], cwd = process.cwd(), mode = "strict", env = process.env,
+    explorationBudget } = options;
+  if (!explorationBudget || event?.isError || mode === "direct" || isChildMultiAgentProcess(env)) return undefined;
+  const toolName = event?.toolName;
+  const input = asObject(event?.input);
+  const exploration = EXPLORATION_TOOL_NAMES.has(toolName) ||
+    (toolName === "bash" && !isFinalVerificationBash(input?.command) && isReadOnlyBash(input?.command));
+  if (!exploration || explorationTargetsWorkflowMetadata(toolName, input, cwd)) return undefined;
+  const marker = terminalResultMarker(
+    currentUserTurnEntries(branch), collectBranchDelegation(branch).startedJobIds,
+  );
+  if (marker === undefined) return undefined;
+  if (explorationBudget.marker !== marker) {
+    explorationBudget.marker = marker;
+    explorationBudget.used = 0;
+  }
+  if (explorationBudget.used > EXPLORATION_BUDGET_LIMIT) return undefined;
+  explorationBudget.used += 1;
+  if (explorationBudget.used <= EXPLORATION_BUDGET_LIMIT) return undefined;
+  return "Delegation advisory: several direct inspection calls followed a delegated result. Reuse the returned evidence; consider a targeted scout if a broader gap remains. Direct inspection remains available.";
 }

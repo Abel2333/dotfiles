@@ -9,7 +9,7 @@ import {
   collectBranchDelegation,
   evaluateParentToolCall as evaluateRawParentToolCall,
   isFinalVerificationBash,
-  isNarrowVerificationBash,
+  parentExplorationAdvisory,
   isParentWorkflowMetadataPath,
   isReadOnlyBash,
 } from "../parent-guard.mjs";
@@ -151,29 +151,177 @@ function bashEvent(command) {
   return { toolName: "bash", input: { command } };
 }
 
-test("active jobs created on the current branch block all broad parent tools", async () => {
-  const branch = workflowBranch("scout", "running");
-  const state = collectBranchDelegation(branch);
-  assert.equal(state.activeJobs.length, 1);
+const INSPECTION_CONFLICTS = [
+  ["active implementer", workflowBranch("implementer", "running")],
+  ["active reviewer", workflowBranch("reviewer", "running")],
+  ["pending implementer", [startCall("pending-impl", "implementer")]],
+  ["pending reviewer", [startCall("pending-review", "reviewer")]],
+  ["pending feasibility", [startCall("pending-feas", "feasibility")]],
+];
 
-  for (const toolName of PARENT_GUARDED_TOOL_NAMES) {
-    const result = await evaluateParentToolCall(event(toolName), { branch });
-    assert.equal(result?.block, true, `${toolName} should be blocked`);
-    assert.match(result.reason, /current-branch subagent job/);
+for (const command of [
+  "file -C -m magic",
+  "file -Cm magic",
+  "file -bC -m magic",
+  "file --compile -m magic",
+  "file --compile --magic-file=magic",
+  "git grep --open-files-in-pager=rm needle",
+  "git grep --open-files-in-pager needle",
+  "git grep --open-files-in-p=sh needle",
+  "git grep -Osh pattern",
+  "git grep -O pattern",
+  "git grep -nOsh pattern",
+]) {
+  test(`RQ-001 rejects effectful inspection: ${command}`, async () => {
+    for (const [label, branch] of INSPECTION_CONFLICTS) {
+      assert.equal((await evaluateParentToolCall(bashEvent(command), { branch }))?.block, true, label);
+    }
+  });
+}
+
+for (const command of [
+  "git log -- src/file.ts",
+  "git diff -- a b",
+  "git show -- plan.md",
+  "sort -- file",
+  "git log -- --output=filename",
+  "sort -- --output=filename",
+]) {
+  test(`MT-002 permits inspection option terminators: ${command}`, async () => {
+    for (const [label, branch] of INSPECTION_CONFLICTS) {
+      assert.equal(await evaluateParentToolCall(bashEvent(command), { branch }), undefined, label);
+    }
+  });
+}
+
+test("inspection controls preserve ordinary file and git grep and block real output flags", async () => {
+  for (const [label, branch] of INSPECTION_CONFLICTS) {
+    for (const command of ["file src/file.ts", "file -b --mime-type src/file.ts",
+      "git grep -n needle", "git grep -F needle -- src", "sort -r file"]) {
+      assert.equal(await evaluateParentToolCall(bashEvent(command), { branch }), undefined, `${label}: ${command}`);
+    }
+    for (const command of ["git log --output=out -- src/file.ts", "git diff --out out -- a b",
+      "git show --output out -- plan.md", "sort --output=out -- file",
+      "sort --compress-program=writer -- file", "sort -roout -- file"]) {
+      assert.equal((await evaluateParentToolCall(bashEvent(command), { branch }))?.block, true, `${label}: ${command}`);
+    }
   }
 });
 
-test("a same-batch subagent start blocks broad sibling tools but not its own start", async () => {
-  const branch = [user("same-batch-user"), startCall("same-batch-start", "scout")];
-  assert.equal(
-    await evaluateParentToolCall(event("subagent"), { branch }),
-    undefined,
-  );
+test("MT-004 explains pending feasibility and unknown starts at the guard boundary", async () => {
+  const unknown = fixedStartCall("unknown-start", "subagent_start");
+  unknown.message.content[0].arguments = {};
+  for (const [id, role, branch] of [
+    ["pending-feas", "feasibility", [startCall("pending-feas", "feasibility")]],
+    ["unknown-start", "unknown", [unknown]],
+  ]) {
+    const result = await evaluateParentToolCall(event("write"), { branch });
+    assert.equal(result?.block, true);
+    assert.ok(result.reason.includes(`pending start ${id} (${role})`));
+    assert.match(result.reason, /pending non-scout or unknown starts/i);
+    assert.match(result.reason, /start result.*job ID/i);
+    assert.equal(await evaluateParentToolCall(event("read"), { branch }), undefined);
+  }
+});
 
+test("MT-004 explains feasibility conflicts with unproven isolation", async () => {
+  const result = await evaluateParentToolCall(event("write"), { branch: workflowBranch("feasibility", "running") });
+  assert.equal(result?.block, true);
+  assert.match(result.reason, /feasibility.*isolation.*unproven/i);
+  assert.match(result.reason, /feasibility-job \(feasibility:running\)/);
+  assert.match(result.reason, /wait.*wait_many/);
+});
+
+test("phase1 keeps inspection available during every active role", async () => {
+  for (const agent of ["scout", "feasibility", "reviewer", "implementer"]) {
+    const branch = workflowBranch(agent, "running");
+    for (const call of [event("read"), event("grep"), event("find"), event("ls"),
+      bashEvent("git diff --stat"), bashEvent("node --check source.mjs"),
+      { toolName: "read", input: { path: "plans/plan.md" } }]) {
+      assert.equal(await evaluateParentToolCall(call, { branch }), undefined, agent);
+    }
+  }
+});
+
+test("phase1 releases terminal workflow locks in the same and later user turns", async () => {
+  for (const state of ["completed", "failed", "aborted", "orphaned"]) {
+    for (const agent of ["reviewer", "implementer"]) {
+      const branch = workflowBranch(agent, state);
+      for (const entries of [branch, [...branch, user("later")]]) {
+        assert.equal(await evaluateParentToolCall(event("write"), { branch: entries }), undefined);
+        assert.equal(await evaluateParentToolCall(bashEvent("node --test test/x.mjs"), { branch: entries }), undefined);
+      }
+    }
+  }
+});
+
+test("phase1 protects active writers, reviews, and unknown pending starts from effects", async () => {
+  const unknown = fixedStartCall("unknown", "subagent_start");
+  unknown.message.content[0].arguments = {};
+  for (const branch of [workflowBranch("implementer", "running"),
+    workflowBranch("reviewer", "running"), [unknown],
+    [startCall("pending-impl", "implementer")], [startCall("pending-review", "reviewer")]]) {
+    for (const call of [event("write"), event("python"), event("powershell"),
+      bashEvent("node --test test/x.mjs"), bashEvent("npm test"), bashEvent("node script.mjs")]) {
+      assert.equal((await evaluateParentToolCall(call, { branch }))?.block, true);
+    }
+    assert.equal(await evaluateParentToolCall(event("read"), { branch }), undefined);
+  }
+});
+
+test("phase1 terminal labels do not override live or unverified process ownership", async () => {
+  for (const evidence of [{ processAlive: true }, { childAlive: true },
+    { supervisorIdentity: "unverified" }, { childIdentity: "owned" }]) {
+    const branch = workflowBranch("implementer", "failed");
+    const resolveJob = async () => ({ ...job("implementer-job", "implementer", "failed"), ...evidence });
+    assert.equal((await evaluateParentToolCall(event("write"), { branch, resolveJob }))?.block, true);
+    assert.equal(await evaluateParentToolCall(event("read"), { branch, resolveJob }), undefined);
+  }
+});
+
+test("phase1 advisory counts successful results once and saturates after repeated inspection", () => {
+  const branch = workflowBranch("scout");
+  const explorationBudget = { used: 0 };
+  const options = { branch, explorationBudget, env: {} };
+  const result = { ...event("read"), content: [{ type: "text", text: "source" }], isError: false };
+  for (let index = 0; index < 8; index += 1) {
+    assert.equal(parentExplorationAdvisory({ ...result, isError: true }, options), undefined);
+  }
+  assert.equal(explorationBudget.used, 0);
+  const advisories = Array.from({ length: 12 }, () => parentExplorationAdvisory(result, options));
+  assert.equal(advisories.filter(Boolean).length, 1);
+  assert.match(advisories.find(Boolean), /targeted scout/i);
+  assert.equal(explorationBudget.used, EXPLORATION_BUDGET_LIMIT + 1);
+  const repeatedResult = [...branch, subagentResult("again", "result", [job("scout-job", "scout", "completed")])];
+  assert.equal(parentExplorationAdvisory(result, { ...options, branch: repeatedResult }), undefined);
+});
+
+test("phase1 advisories recognize owned results from a prior user turn", () => {
+  const branch = [...workflowBranch("scout", "running"), user("later"),
+    subagentResult("finished", "result", [job("scout-job", "scout", "completed")])];
+  const explorationBudget = { used: 0 };
+  const responses = Array.from({ length: 8 }, () => parentExplorationAdvisory(
+    event("read"), { branch, explorationBudget, env: {} },
+  ));
+  assert.equal(responses.filter(Boolean).length, 1);
+  const unrelated = [user("unrelated"), subagentResult("foreign", "result", [job("foreign", "scout", "completed")])];
+  const untouched = { used: 0 };
+  assert.equal(parentExplorationAdvisory(event("read"), { branch: unrelated, explorationBudget: untouched, env: {} }), undefined);
+  assert.equal(untouched.used, 0);
+});
+
+test("active scouts allow independent parent work through the security gate", async () => {
+  const branch = workflowBranch("scout", "running");
+  assert.equal(collectBranchDelegation(branch).activeJobs.length, 1);
   for (const toolName of PARENT_GUARDED_TOOL_NAMES) {
-    const result = await evaluateParentToolCall(event(toolName), { branch });
-    assert.equal(result?.block, true, `${toolName} should be blocked with pending start`);
-    assert.match(result.reason, /pending start same-batch-start/);
+    assert.equal(await evaluateParentToolCall(event(toolName), { branch }), undefined, toolName);
+  }
+});
+
+test("same-batch read-only scout starts allow independent sibling tools", async () => {
+  const branch = [user("same-batch-user"), startCall("same-batch-start", "scout")];
+  for (const toolName of [...PARENT_GUARDED_TOOL_NAMES, "subagent"]) {
+    assert.equal(await evaluateParentToolCall(event(toolName), { branch }), undefined, toolName);
   }
 });
 
@@ -189,15 +337,15 @@ test("fixed startup names create pending locks and retained launch ownership", a
     const pending = [user(`${name}-pending-user`), fixedStartCall(id, name, agent)];
     const pendingState = collectBranchDelegation(pending);
     assert.deepEqual(pendingState.pendingStarts.map((item) => item.id), [id], name);
-    const pendingBlock = await evaluateParentToolCall(event("read"), { branch: pending });
-    assert.equal(pendingBlock?.block, true, `${name} pending start must block broad calls`);
+    const pendingRead = await evaluateParentToolCall(event("read"), { branch: pending });
+    assert.equal(pendingRead, undefined, `${name} permits inspection during startup`);
 
     const retained = [...pending, fixedStartResult(id, name, agent)];
     const retainedState = collectBranchDelegation(retained);
     assert.deepEqual([...retainedState.startedJobIds], [id], name);
     assert.equal(retainedState.activeJobs.length, 1, name);
     const activeBlock = await evaluateParentToolCall(event("write"), { branch: retained });
-    assert.equal(activeBlock?.block, true, `${name} result must establish ownership`);
+    assert.equal(Boolean(activeBlock?.block), agent !== "scout", `${name} respects the role conflict`);
   }
 });
 
@@ -278,7 +426,8 @@ test("historical agent_goal queries and fixed goal mutations never establish bra
 });
 
 test("delegated children bypass parent branch restrictions", async () => {
-  const branch = workflowBranch("scout", "running");
+  const branch = workflowBranch("implementer", "running");
+  assert.equal((await evaluateParentToolCall(event("write"), { branch }))?.block, true);
   assert.equal(
     await evaluateParentToolCall(event("write"), {
       branch,
@@ -289,30 +438,30 @@ test("delegated children bypass parent branch restrictions", async () => {
 });
 
 test("stale non-terminal branch snapshots are refreshed against retained jobs", async () => {
-  const branch = workflowBranch("scout", "running");
+  const branch = workflowBranch("implementer", "running");
 
-  const cleaned = await evaluateParentToolCall(event("read"), {
+  const cleaned = await evaluateParentToolCall(event("write"), {
     branch,
     resolveJob: async () => undefined,
   });
   assert.equal(cleaned, undefined);
 
-  const live = await evaluateParentToolCall(event("read"), {
+  const live = await evaluateParentToolCall(event("write"), {
     branch,
-    resolveJob: async () => job("scout-job", "scout", "running"),
+    resolveJob: async () => job("implementer-job", "implementer", "running"),
   });
   assert.equal(live?.block, true);
 
-  const completed = await evaluateParentToolCall(event("read"), {
+  const completed = await evaluateParentToolCall(event("write"), {
     branch,
-    resolveJob: async () => job("scout-job", "scout", "completed"),
+    resolveJob: async () => job("implementer-job", "implementer", "completed"),
   });
   assert.equal(completed, undefined);
 });
 
 test("a lookup error does not clear a genuinely active job", async () => {
-  const branch = workflowBranch("scout", "running");
-  const result = await evaluateParentToolCall(event("read"), {
+  const branch = workflowBranch("implementer", "running");
+  const result = await evaluateParentToolCall(event("write"), {
     branch,
     resolveJob: async () => {
       throw new Error("unrelated lookup failure");
@@ -321,7 +470,7 @@ test("a lookup error does not clear a genuinely active job", async () => {
   assert.equal(result?.block, true);
 
   const withUnrelatedErrorResult = [
-    ...workflowBranch("scout", "running"),
+    ...workflowBranch("implementer", "running"),
     {
       type: "message",
       id: "unrelated-error",
@@ -334,16 +483,16 @@ test("a lookup error does not clear a genuinely active job", async () => {
       },
     },
   ];
-  const stillActive = await evaluateParentToolCall(event("read"), {
+  const stillActive = await evaluateParentToolCall(event("write"), {
     branch: withUnrelatedErrorResult,
-    resolveJob: async (reference) => job(reference, "scout", "running"),
+    resolveJob: async (reference) => job(reference, "implementer", "running"),
   });
   assert.equal(stillActive?.block, true);
 });
 
 test("same-batch pending starts survive live refresh of other jobs", async () => {
-  const branch = [user("batch-user"), startCall("batch-start", "scout")];
-  const result = await evaluateParentToolCall(event("read"), {
+  const branch = [user("batch-user"), startCall("batch-start", "implementer")];
+  const result = await evaluateParentToolCall(event("write"), {
     branch,
     resolveJob: async () => undefined,
   });
@@ -351,14 +500,14 @@ test("same-batch pending starts survive live refresh of other jobs", async () =>
   assert.match(result.reason, /pending start batch-start/);
 });
 
-test("strict mode blocks project writes after a workflow while preserving plans", async () => {
-  const branch = workflowBranch("implementer");
+test("strict mode blocks active writer effects while preserving plans", async () => {
+  const branch = workflowBranch("implementer", "running");
   const blockedEdit = await evaluateParentToolCall(event("edit"), {
     branch,
     cwd: "/workspace/project",
   });
   assert.equal(blockedEdit?.block, true);
-  assert.match(blockedEdit.reason, /parent project edits remain blocked/);
+  assert.match(blockedEdit.reason, /shared workspace writer or reviewer/);
 
   assert.equal(
     await evaluateParentToolCall(
@@ -380,7 +529,7 @@ test("strict mode blocks project writes after a workflow while preserving plans"
     { branch, cwd: "/workspace/project" },
   );
   assert.equal(mutatingBash?.block, true);
-  assert.match(mutatingBash.reason, /parent project edits remain blocked/);
+  assert.match(mutatingBash.reason, /shared workspace writer or reviewer/);
   assert.equal(
     await evaluateParentToolCall(
       { toolName: "bash", input: { command: "git diff --check" } },
@@ -391,15 +540,14 @@ test("strict mode blocks project writes after a workflow while preserving plans"
   assert.equal(isReadOnlyBash("sort -o output.txt input.txt"), false);
 });
 
-test("reviewer workflow routes findings to remediation and direct mode is an escape", async () => {
-  const reviewerBranch = workflowBranch("reviewer");
+test("active reviews preserve a stable workspace and direct mode is an escape", async () => {
+  const reviewerBranch = workflowBranch("reviewer", "running");
   const strict = await evaluateParentToolCall(event("write"), {
     branch: reviewerBranch,
     cwd: "/workspace/project",
   });
   assert.equal(strict?.block, true);
-  assert.match(strict.reason, /Reviewer findings must be sent to a remediation implementer/);
-  assert.match(strict.reason, /parent-accepted Finding IDs/);
+  assert.match(strict.reason, /shared workspace writer or reviewer/);
 
   assert.equal(
     await evaluateParentToolCall(event("write"), {
@@ -411,14 +559,13 @@ test("reviewer workflow routes findings to remediation and direct mode is an esc
   );
 });
 
-test("failed implementer continuation lock persists across later user messages", async () => {
+test("failed implementer history releases writes across later user messages", async () => {
   const failed = workflowBranch("implementer", "failed");
   const firstTurn = await evaluateParentToolCall(event("edit"), {
     branch: failed,
     cwd: "/workspace/project",
   });
-  assert.equal(firstTurn?.block, true);
-  assert.match(firstTurn.reason, /continuation implementer/);
+  assert.equal(firstTurn, undefined);
 
   const laterTurn = [...failed, user("next-user-turn")];
   for (const toolName of ["edit", "write", "powershell"]) {
@@ -426,14 +573,13 @@ test("failed implementer continuation lock persists across later user messages",
       branch: laterTurn,
       cwd: "/workspace/project",
     });
-    assert.equal(result?.block, true, `${toolName} should stay blocked`);
-    assert.match(result.reason, /continuation implementer/);
+    assert.equal(result, undefined, `${toolName} is released`);
   }
   const mutatingBash = await evaluateParentToolCall(
     { toolName: "bash", input: { command: "git commit -am update" } },
     { branch: laterTurn, cwd: "/workspace/project" },
   );
-  assert.equal(mutatingBash?.block, true);
+  assert.equal(mutatingBash, undefined);
   assert.equal(
     await evaluateParentToolCall(
       { toolName: "write", input: { path: "plans/note.md" } },
@@ -449,7 +595,7 @@ test("a later completed implementer clears the continuation lock", async () => {
     branch: completedContinuation,
     cwd: "/workspace/project",
   });
-  assert.equal(sameTurn?.block, true);
+  assert.equal(sameTurn, undefined);
 
   const thirdTurn = [...completedContinuation, user("third-user-turn")];
   assert.equal(
@@ -461,7 +607,7 @@ test("a later completed implementer clears the continuation lock", async () => {
   );
 });
 
-test("a later failed continuation stays unresolved and a running one stays protected", async () => {
+test("a failed continuation releases writes and a running continuation stays protected", async () => {
   const failedAgain = [
     ...continuationBranch("failed", "failed"),
     user("third-user-turn"),
@@ -470,11 +616,10 @@ test("a later failed continuation stays unresolved and a running one stays prote
     branch: failedAgain,
     cwd: "/workspace/project",
   });
-  assert.equal(blocked?.block, true);
-  assert.match(blocked.reason, /continuation implementer/);
+  assert.equal(blocked, undefined);
 
   const running = continuationBranch("failed", "running");
-  const protectedResult = await evaluateParentToolCall(event("read"), {
+  const protectedResult = await evaluateParentToolCall(event("write"), {
     branch: running,
     resolveJob: async (reference) => job(reference, "implementer", "running"),
   });
@@ -488,6 +633,42 @@ test("a later failed continuation stays unresolved and a running one stays prote
     }),
     undefined,
   );
+});
+
+test("phase1 read-only classification rejects output operands and shell expansion", async () => {
+  const branch = workflowBranch("implementer", "running");
+  for (const command of ["./git status", "./rg pattern src", "uniq input.txt output.txt",
+    "sort -ooutput.txt input.txt", "sort --out=output.txt input.txt", "sort -rooutput.txt input.txt",
+    "git $FLAGS diff", "find src -ex\\ec rm {} +", "rg --pre=writer pattern src",
+    "sort --compress-program=writer input.txt", "fd -Xwriter", "git diff --out=output.txt",
+    "node --check $FLAGS",
+    "node --test test/x.mjs", "python -m pytest", "git diff > output.txt"]) {
+    assert.equal(isReadOnlyBash(command), false, command);
+    assert.equal((await evaluateParentToolCall(bashEvent(command), { branch }))?.block, true, command);
+  }
+});
+
+test("phase1 feasibility writes conflict only when isolation is not proven", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-parent-isolation-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const parentRoot = path.join(root, "parent");
+  const scratch = path.join(root, "scratch");
+  await fs.mkdir(parentRoot);
+  await fs.mkdir(scratch);
+  const alias = path.join(root, "parent-alias");
+  await fs.symlink(parentRoot, alias);
+  const branch = workflowBranch("feasibility", "running");
+  for (const [metadata, blocked] of [
+    [{ mode: "research" }, false],
+    [{ mode: "scratch", cwd: scratch }, false],
+    [{ mode: "worktree", cwd: parentRoot }, true],
+    [{ mode: "scratch", cwd: alias }, true],
+    [{ mode: "scratch" }, true],
+    [{}, true],
+  ]) {
+    const resolveJob = async () => ({ job: { id: "feasibility-job", agent: "feasibility", state: "running", ...metadata } });
+    assert.equal(Boolean((await evaluateParentToolCall(event("write"), { branch, cwd: parentRoot, resolveJob }))?.block), blocked);
+  }
 });
 
 test("read-only bash rejects git output, config, and fd exec escapes", () => {
@@ -526,196 +707,37 @@ test("read-only bash rejects git output, config, and fd exec escapes", () => {
   }
 });
 
-test("narrow verification rejects chaining, control syntax, and second commands", () => {
-  const rejected = [
-    "pytest ; git commit -am x",
-    "pytest && git commit -am x",
-    "node --test test/x.test.mjs && git commit -am x",
-    "node --test test/x.test.mjs || true",
-    "node --test test/x.test.mjs | tee out.txt",
-    "node --test test/x.test.mjs &",
-    "node --test > out.txt",
-    "node --test $(evil)",
-    "node --test `evil`",
-    "node --test (evil)",
-    "cd /tmp && pytest && git commit -am x",
-    "cd /tmp && cd /var && pytest",
-    "cd /tmp; pytest",
-    "cd /tmp && pytest > out.txt",
-  ];
-  for (const command of rejected) {
-    assert.equal(isNarrowVerificationBash(command), false, command);
-  }
-
-  assert.equal(isNarrowVerificationBash("cd /tmp && pytest -q"), true);
-  assert.equal(
-    isNarrowVerificationBash("cd /tmp && timeout 600 pytest -q"),
-    true,
-  );
-});
-
-test("narrow verification allows the focused test and lint commands in use", () => {
-  const allowed = [
-    "pytest -q",
-    "python -m pytest tests/test_app.py",
-    "python3 -m mypy src",
-    "uv run pytest -q",
-    "uv run --project /home/user/Tools/pyenvs/app pytest -q",
-    "uv run ruff check .",
-    "uv run --project /home/user/Tools/pyenvs/app ruff format --check .",
-    "uv run mypy src",
-    "ruff check src",
-    "ruff format --check src",
-    "node --test test/parent-guard.test.mjs",
-    "node --check script.mjs",
-    "timeout 600 node --test test/x.test.mjs",
-    "timeout -s KILL 600 uv run pytest",
-    "timeout --signal=TERM 600 python3 -m pytest",
-    "npm test",
-    "npm run lint",
-    "pnpm run typecheck",
-    "yarn test",
-    "npx vitest run",
-    "npx tsc --noEmit",
-    "cargo test --all",
-    "go test ./...",
-    "make test",
-    "just test",
-  ];
-  for (const command of allowed) {
-    assert.equal(isNarrowVerificationBash(command), true, command);
-  }
-});
-
-test("narrow verification rejects installs and mutating verification flags", () => {
-  const rejected = [
-    "npm install",
-    "npm ci",
-    "pnpm add left-pad",
-    "yarn add left-pad",
-    "uv add requests",
-    "uv sync",
-    "uv pip install requests",
-    "uv run python script.py",
-    "uv run ruff format .",
-    "ruff format .",
-    "ruff check --fix",
-    "python script.py",
-    "python -m pip install requests",
-    "python3 -m pytest --fix",
-    "node script.js",
-    "node -e run",
-    "node --eval=run --test",
-    "npx tsc",
-    "npm run build",
-    "npm exec vitest",
-    "cargo build",
-    "go run ./cmd",
-    "make install",
-    "sudo pytest",
-  ];
-  for (const command of rejected) {
-    assert.equal(isNarrowVerificationBash(command), false, command);
-  }
-});
-
-test("post-result exploration budget allows four broad calls then blocks", async () => {
+test("post-result exploration is advisory and resets at a new user turn", async () => {
   const branch = workflowBranch("feasibility");
-  const budget = { marker: undefined, used: 0 };
-
+  const explorationBudget = { used: 0 };
   for (let index = 0; index < EXPLORATION_BUDGET_LIMIT; index += 1) {
-    assert.equal(
-      await evaluateParentToolCall(event("read"), {
-        branch,
-        explorationBudget: budget,
-      }),
-      undefined,
-    );
+    assert.equal(parentExplorationAdvisory(event("read"), { branch, explorationBudget, env: {} }), undefined);
   }
-  const blocked = await evaluateParentToolCall(event("read"), {
-    branch,
-    explorationBudget: budget,
-  });
-  assert.equal(blocked?.block, true);
-  assert.match(blocked.reason, /Start a targeted scout/);
-
-  const newTerminalResult = [
-    ...branch,
-    subagentResult("second-result", "result", [
-      job("feasibility-job", "feasibility", "completed"),
-    ]),
-  ];
-  assert.equal(
-    await evaluateParentToolCall(event("grep"), {
-      branch: newTerminalResult,
-      explorationBudget: budget,
-    }),
-    undefined,
-  );
+  assert.match(parentExplorationAdvisory(event("read"), { branch, explorationBudget, env: {} }), /targeted scout/);
+  assert.equal(await evaluateParentToolCall(event("read"), { branch }), undefined);
+  const nextTurn = [...branch, ...workflowBranch("reviewer")];
+  assert.equal(parentExplorationAdvisory(event("read"), { branch: nextTurn, explorationBudget, env: {} }), undefined);
+  assert.equal(explorationBudget.used, 1);
 });
 
-test("parallel post-result exploration consumes distinct budget slots", async () => {
-  const branch = workflowBranch("scout");
-  const budget = { marker: undefined, used: 0 };
-
-  const results = await Promise.all(
-    Array.from({ length: EXPLORATION_BUDGET_LIMIT + 1 }, () =>
-      evaluateParentToolCall(event("read"), { branch, explorationBudget: budget }),
-    ),
-  );
-  assert.equal(results.filter((entry) => entry?.block).length, 1);
-  assert.equal(budget.used, EXPLORATION_BUDGET_LIMIT + 1);
-});
-
-test("narrow verification and plans metadata do not consume the exploration budget", async () => {
+test("verification and plans metadata results do not consume the advisory budget", () => {
   const branch = workflowBranch("feasibility");
-  const budget = { marker: undefined, used: 0 };
-
+  const explorationBudget = { used: 0 };
   for (let index = 0; index < 6; index += 1) {
-    assert.equal(
-      await evaluateParentToolCall(bashEvent("node --test test/x.test.mjs"), {
-        branch,
-        explorationBudget: budget,
-      }),
-      undefined,
-    );
+    for (const call of [bashEvent("node --test test/x.test.mjs"),
+      bashEvent("node --check source.mjs"), bashEvent("git diff --check"),
+      { toolName: "write", input: { path: "plans/note.md" } },
+      { toolName: "read", input: { path: "plans/note.md" } }]) {
+      assert.equal(parentExplorationAdvisory(call, {
+        branch, explorationBudget, cwd: "/workspace/project", env: {},
+      }), undefined);
+    }
   }
-  for (let index = 0; index < 6; index += 1) {
-    assert.equal(
-      await evaluateParentToolCall(
-        { toolName: "write", input: { path: "plans/note.md" } },
-        { branch, cwd: "/workspace/project", explorationBudget: budget },
-      ),
-      undefined,
-    );
-    assert.equal(
-      await evaluateParentToolCall(
-        { toolName: "read", input: { path: "plans/plan.md" } },
-        { branch, cwd: "/workspace/project", explorationBudget: budget },
-      ),
-      undefined,
-    );
-  }
-  assert.equal(budget.used, 0);
-
-  for (let index = 0; index < EXPLORATION_BUDGET_LIMIT; index += 1) {
-    assert.equal(
-      await evaluateParentToolCall(event("read"), {
-        branch,
-        explorationBudget: budget,
-      }),
-      undefined,
-    );
-  }
-  const blocked = await evaluateParentToolCall(event("read"), {
-    branch,
-    explorationBudget: budget,
-  });
-  assert.equal(blocked?.block, true);
+  assert.equal(explorationBudget.used, 0);
 });
 
-test("plans metadata stays writable while an active job blocks other tools", async () => {
-  const branch = workflowBranch("scout", "running");
+test("plans metadata stays writable while an active writer blocks other effects", async () => {
+  const branch = workflowBranch("implementer", "running");
   assert.equal(
     await evaluateParentToolCall(
       { toolName: "edit", input: { path: "plans/accepted-plan.md" } },
@@ -751,7 +773,7 @@ test("nested Markdown plans stay writable while active and reject escape paths",
   assert.equal(isParentWorkflowMetadataPath(root, path.join(outside, "plan.md")), false);
   assert.equal(isParentWorkflowMetadataPath(root, "plans/outside/escape.md"), false);
 
-  const branch = workflowBranch("scout", "running");
+  const branch = workflowBranch("implementer", "running");
   assert.equal(
     await evaluateParentToolCall(
       { toolName: "write", input: { path: nestedPlan } },
@@ -771,20 +793,8 @@ test("nested Markdown plans stay writable while active and reject escape paths",
   assert.equal(symlinkWrite?.block, true);
 });
 
-test("final verification stays available after exploration budget exhaustion", async () => {
-  const branch = workflowBranch("implementer");
-  const budget = { marker: undefined, used: 0 };
-
-  for (let index = 0; index < EXPLORATION_BUDGET_LIMIT; index += 1) {
-    assert.equal(
-      await evaluateParentToolCall(event("read"), { branch, explorationBudget: budget }),
-      undefined,
-    );
-  }
-  assert.equal(
-    (await evaluateParentToolCall(event("read"), { branch, explorationBudget: budget }))?.block,
-    true,
-  );
+test("final verification stays available during an active writer", async () => {
+  const branch = workflowBranch("implementer", "running");
 
   for (const command of [
     "sha256sum dot_pi/agent/extensions/security/gate.ts",
@@ -794,19 +804,15 @@ test("final verification stays available after exploration budget exhaustion", a
   ]) {
     assert.equal(isFinalVerificationBash(command), true, command);
     assert.equal(
-      await evaluateParentToolCall(bashEvent(command), {
-        branch,
-        explorationBudget: budget,
-      }),
+      await evaluateParentToolCall(bashEvent(command), { branch }),
       undefined,
       command,
     );
   }
-  assert.equal(budget.used, EXPLORATION_BUDGET_LIMIT + 1);
 
   const arbitraryNode = await evaluateParentToolCall(
     bashEvent("node script.mjs --check"),
-    { branch, explorationBudget: budget },
+    { branch },
   );
   assert.equal(arbitraryNode?.block, true);
 });
@@ -837,20 +843,8 @@ test("final verification permits only bounded integrity and syntax commands", ()
   }
 });
 
-test("final and narrow verification require bare executable tokens", async () => {
-  const branch = workflowBranch("implementer");
-  const budget = { marker: undefined, used: 0 };
-
-  for (let index = 0; index < EXPLORATION_BUDGET_LIMIT; index += 1) {
-    assert.equal(
-      await evaluateParentToolCall(event("read"), { branch, explorationBudget: budget }),
-      undefined,
-    );
-  }
-  assert.equal(
-    (await evaluateParentToolCall(event("read"), { branch, explorationBudget: budget }))?.block,
-    true,
-  );
+test("static verification requires bare executable tokens and executable checks wait for release", async () => {
+  const branch = workflowBranch("implementer", "running");
 
   const allowedFinal = [
     "sha256sum source.mjs",
@@ -861,32 +855,30 @@ test("final and narrow verification require bare executable tokens", async () =>
   ];
   for (const command of allowedFinal) {
     assert.equal(isFinalVerificationBash(command), true, command);
-    assert.equal(isNarrowVerificationBash(command), true, command);
     assert.equal(
-      await evaluateParentToolCall(bashEvent(command), {
-        branch,
-        explorationBudget: budget,
-      }),
+      await evaluateParentToolCall(bashEvent(command), { branch }),
       undefined,
       command,
     );
   }
 
-  const allowedTests = [
+  const executableChecks = [
     "node --test test/source.test.mjs",
     "bun --test test/source.test.mjs",
+    "python -m pytest tests/test_app.py",
+    "npm run lint",
+    "timeout 600 node --test test/source.test.mjs",
+    "cd src && pytest -q",
   ];
-  for (const command of allowedTests) {
+  for (const command of executableChecks) {
     assert.equal(isFinalVerificationBash(command), false, command);
-    assert.equal(isNarrowVerificationBash(command), true, command);
-    assert.equal(
-      await evaluateParentToolCall(bashEvent(command), {
-        branch,
-        explorationBudget: budget,
-      }),
-      undefined,
-      command,
-    );
+    for (const agent of ["implementer", "reviewer"]) {
+      const running = workflowBranch(agent, "running");
+      assert.equal((await evaluateParentToolCall(bashEvent(command), { branch: running }))?.block, true, command);
+      assert.equal(await evaluateParentToolCall(bashEvent(command), {
+        branch: running, resolveJob: async () => job(`${agent}-job`, agent, "completed"),
+      }), undefined, command);
+    }
   }
 
   const rejectedFinal = [
@@ -907,16 +899,9 @@ test("final and narrow verification require bare executable tokens", async () =>
 
   for (const command of rejectedFinal) {
     assert.equal(isFinalVerificationBash(command), false, command);
-    assert.equal(isNarrowVerificationBash(command), false, command);
-  }
-  for (const command of rejectedTests) {
-    assert.equal(isNarrowVerificationBash(command), false, command);
   }
   for (const command of [...rejectedFinal, ...rejectedTests]) {
-    const result = await evaluateParentToolCall(bashEvent(command), {
-      branch,
-      explorationBudget: budget,
-    });
+    const result = await evaluateParentToolCall(bashEvent(command), { branch });
     assert.equal(result?.block, true, command);
   }
 });

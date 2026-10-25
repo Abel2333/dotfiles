@@ -44,6 +44,37 @@ function snapshot(overrides = {}) {
   };
 }
 
+test("compact receipts stay bounded while full results preserve all old failures without private fields", () => {
+  const result = { ...snapshot(), messaging: { admission: "open", revision: 32,
+    receipts: Array.from({ length: 32 }, (_, i) => ({
+      messageId: `id-${i}-` + "x".repeat(122), progress: "accepted", ack: "queued",
+      ...(i === 0 ? { outcome: "failed", reason: "Input handler consumed the prompt" } : {}),
+      ...(i === 1 ? { outcome: "unknown", reason: "Runtime settled without complete correlated processing evidence" } : {}),
+      body: "PRIVATE-BODY", marker: "PRIVATE-MARKER", provenance: { secret: "PRIVATE-PROVENANCE" },
+    })),
+  } };
+  const compact = formatCompactSnapshot(result);
+  const segment = compact.slice(compact.indexOf(" messages="), compact.indexOf(" next="));
+  assert.ok(Buffer.byteLength(segment) <= 250, `receipt segment is ${Buffer.byteLength(segment)} bytes`);
+  assert.match(compact, /state=running/);
+  assert.match(compact, /next=wait for a state change/);
+  assert.match(segment, /total=32.*failed=1.*unknown=1.*\+30 older/);
+  const detail = formatResultContent(result, "retained answer", "full");
+  for (const item of result.messaging.receipts) assert.ok(detail.includes(`message ${item.messageId}:`));
+  assert.match(detail, /Input handler consumed the prompt/);
+  assert.doesNotMatch(compact + detail, /PRIVATE-/);
+});
+
+test("unconfirmed interruption remains visible and never suggests replacement work", () => {
+  const value = { ...snapshot({ job: { state: "aborted", interruptCapability: 1 } }),
+    execution: { state: "live" }, interruption: { state: "unconfirmed", ackKind: "rpc-idle", lastEvidence: "Pi idle; group still live" } };
+  const compact = formatCompactSnapshot(value);
+  assert.match(compact, /interrupt=unconfirmed execution=live/);
+  assert.match(compact, /retain protection.*explicit abort/);
+  assert.doesNotMatch(compact, /start a new/);
+  assert.match(formatResultContent(value, "partial answer", "full"), /Pi idle; group still live/);
+});
+
 test("compact job rendering omits session paths, tool arguments, and output", () => {
   const rendered = formatCompactSnapshot(snapshot());
   assert.match(rendered, /^job=job-12345678 agent=reviewer state=running elapsed=1m 5s/);
@@ -144,14 +175,15 @@ test("failed and orphaned compact snapshots expose bounded one-line errors", () 
   }
 });
 
-test("failed implementer output requires a continuation implementer", () => {
+test("failed implementer output offers recovery without a historical write lock", () => {
   const rendered = formatCompactSnapshot(
     snapshot({
       job: { agent: "implementer", state: "failed", errorMessage: "worker failed" },
     }),
   );
   assert.match(rendered, /continuation implementer/);
-  assert.match(rendered, /parent project edits remain blocked/);
+  assert.doesNotMatch(rendered, /parent project edits remain blocked/);
+  assert.match(rendered, /inspect retained changes and error details/);
 });
 
 test("completed reviewer output routes accepted findings to remediation", () => {

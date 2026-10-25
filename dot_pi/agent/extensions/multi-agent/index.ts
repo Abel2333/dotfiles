@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { StringEnum } from "@earendil-works/pi-ai";
+import { StringEnum, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import {
   type ExtensionAPI,
   type ExtensionContext,
@@ -15,6 +15,7 @@ import { findAgent } from "./agents";
 import {
   collectBranchDelegation,
   evaluateParentToolCall,
+  parentExplorationAdvisory,
 } from "./parent-guard.mjs";
 import {
   BranchGoalStore,
@@ -51,6 +52,7 @@ import {
 } from "./goal-reminder.mjs";
 import {
   abortJob,
+  interruptJob,
   acquireFeasibilityLease,
   acquireImplementerLeases,
   cleanupJob,
@@ -60,6 +62,11 @@ import {
   getJobResult,
   getJobSnapshot,
   getJobSnapshotReadOnly,
+  readFollowupSource,
+  readResumeSource,
+  acquireResumeWorktreeLease,
+  readMessageSource,
+  sendJobMessage,
   hasActiveFeasibilityJob,
   listJobSnapshots,
   releaseUnstartedLease,
@@ -68,9 +75,12 @@ import {
   startJob,
   observeJobs,
 } from "./jobs";
+import { assertResumeLaunchLeases } from "./resume";
+import { borrowResumeWorkspace } from "./resume-workspace";
 import { truncateUtf8 } from "./limits.mjs";
 import {
   formatCompactSnapshots,
+  formatMessagingDetail,
   formatResultContent,
   formatStatsSummary,
 } from "./presentation.mjs";
@@ -172,7 +182,7 @@ const ThinkingSchema = StringEnum(THINKING_LEVELS, {
 });
 const LifecycleActionSchema = StringEnum(LIFECYCLE_ACTIONS, {
   description:
-    "status, wait, wait_many, result, abort, list, authorize, or stats. Startup uses one of the dedicated subagent_start tools.",
+    "status, wait, wait_many, result, abort, list, authorize, or stats. Launch uses a dedicated fresh startup or source-owned follow-up tool.",
 });
 const GoalBindingSchema = Type.Object({
   expectedRevision: Type.Integer({
@@ -309,6 +319,26 @@ const SubagentStartManyBoundParams = Type.Object({
   }),
 }, { additionalProperties: false });
 
+const SendParams = Type.Object({
+  jobId: Type.String({ minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9-]*$" }),
+  messageId: Type.String({ minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9-]*$" }),
+  message: Type.String({ minLength: 1, maxLength: 16384, description: "Supplemental message, at most 16 KiB UTF-8" }),
+}, { additionalProperties: false });
+
+const FollowupFields = {
+  jobId: Type.String({ minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9-]*$", description: "Owned completed scout/research, reviewer/research or implementer/project source ID or unique owned prefix" }),
+  task: Type.String({ minLength: 1, description: "New assignment; inherited assignments are historical context" }),
+  summary: Type.String(SUMMARY_SCHEMA),
+};
+const FollowupParams = Type.Object(FollowupFields, { additionalProperties: false });
+const FollowupBoundParams = Type.Object({ ...FollowupFields, goalBinding: GoalBindingSchema }, { additionalProperties: false });
+const ResumeFields = {
+  ...FollowupFields,
+  jobId: Type.String({ minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9-]*$", description: "Owned confirmed interrupted source job ID or unique owned prefix" }),
+};
+const ResumeParams = Type.Object(ResumeFields, { additionalProperties: false });
+const ResumeBoundParams = Type.Object({ ...ResumeFields, goalBinding: GoalBindingSchema }, { additionalProperties: false });
+
 const SubagentParams = Type.Object({
   action: LifecycleActionSchema,
   jobId: Type.Optional(
@@ -330,14 +360,14 @@ const SubagentParams = Type.Object({
     Type.Number({
       minimum: 0,
       description:
-        "Observation window. A wait always lasts at least the selected role floor: scout 600s, reviewer/feasibility 1200s, implementer 1800s (mixed jobs use the longest). Shorter explicit values, including 0, are raised to that floor; a wait never terminates the child. Use action=status for a non-blocking snapshot.",
+        "Observation window in seconds, default 300 for every role. Explicit finite nonnegative values are honored; 0 returns a snapshot. Expiry or cancellation never terminates a child. Completion, failure, pending approval, or inactivity can return early.",
     }),
   ),
   stallSeconds: Type.Optional(
     Type.Number({
       minimum: 0,
       description:
-        "Inactivity observation floor. A positive value is raised to the selected role floor: scout 600s, reviewer/feasibility 1200s, implementer 1800s (mixed jobs use the longest); 0 disables early stalled observation return.",
+        "Independent inactivity threshold in seconds, default 600 for every role. Explicit finite nonnegative values are honored; 0 disables early inactivity return.",
     }),
   ),
   cursor: Type.Optional(
@@ -539,6 +569,7 @@ function snapshotText(
     `turns: ${live.usage.turns}`,
     `tokens: in ${formatTokens(live.usage.input)}, out ${formatTokens(live.usage.output)}, cache ${formatTokens(live.usage.cacheRead)}`,
   ];
+  if (snapshot.messaging) lines.push(formatMessagingDetail(snapshot.messaging));
   for (const request of snapshot.pendingApprovals ?? []) {
     lines.push(
       `approval required: ${request.id}`,
@@ -554,6 +585,8 @@ function snapshotText(
       "supervisor identity: unverified (signals and cleanup disabled)",
     );
   }
+  if (snapshot.interruption) lines.push(`interrupt: ${snapshot.interruption.state}; ${snapshot.interruption.method ?? "cooperative"}${snapshot.interruption.reason ? `; ${snapshot.interruption.reason}` : ""}`);
+  if (snapshot.execution && snapshot.execution.state !== "legacy") lines.push(`managed execution: ${snapshot.execution.state}`);
   if (snapshot.childIdentity === "unverified") {
     lines.push("child identity: unverified (signals and cleanup disabled)");
   }
@@ -1337,9 +1370,21 @@ export function createMultiAgent(
       cwd: ctx.cwd,
       mode: parentMode,
       resolveJob: resolveParentGuardJob,
-      explorationBudget,
     }),
   );
+  pi.on("tool_result", (event, ctx) => {
+    const advisory = parentExplorationAdvisory(event, {
+      branch: ctx.sessionManager.getBranch(),
+      cwd: ctx.cwd,
+      mode: parentMode,
+      explorationBudget,
+    });
+    if (!advisory) return;
+    return {
+      content: [...event.content, { type: "text" as const, text: advisory }],
+      structuredContent: event.structuredContent,
+    };
+  });
 
   pi.registerCommand("agent-mode", {
     description: "Show or set the session-local parent delegation guard mode",
@@ -1863,7 +1908,7 @@ export function createMultiAgent(
         ? ["", "Goal association notes:", ...notes.map((note) => `- ${note}`)]
         : []),
       "",
-      "Observe with subagent action=wait (role defaults: scout 600s, reviewer/feasibility 1200s, implementer 1800s), status, or result.",
+      "Observe with subagent action=wait (default 300 seconds for every role), wait_many, status, or result.",
     ].join("\n");
     return {
       content: [{ type: "text" as const, text }],
@@ -1885,8 +1930,10 @@ export function createMultiAgent(
       promptSnippet: "Start a persistent background subagent with a fixed request shape",
       executionMode: "sequential",
       promptGuidelines: [
-        "Use subagent_start for one ordinary task without a branch goal, subagent_start_many for one or two ordinary read-only tasks, subagent_start_bound for one required goal-bound task, and subagent_start_many_bound for one or two required goal-bound read-only tasks.",
-        "Every startup task requires an explicit model and one-line summary. Omit thinking to keep the selected model default.",
+        "Use subagent_start for one fresh ordinary task without a branch goal, subagent_start_many for one or two fresh ordinary read-only tasks, subagent_start_bound for one fresh required goal-bound task, and subagent_start_many_bound for one or two fresh required goal-bound read-only tasks.",
+        "For an owned completed scout/research, reviewer/research or implementer/project source, use the single-task subagent_followup for unbound work or subagent_followup_bound with a fresh current goalBinding. Follow-up tools inherit the frozen role, exact model, thinking and workspace and repeat task authorization.",
+        "Every fresh startup task requires an explicit model and one-line summary. Omit thinking to keep the selected model default.",
+        "While an owned RPC scout/research job is running, use subagent_send with jobId, stable messageId and message. It supplements the frozen task; ACK is not processing and messages never change goal authority.",
         "Only bound startup tools accept goalBinding. Never infer a binding or put top-level single-task fields on a many-task tool.",
         "Do not ask a subagent to invoke another agent.",
       ],
@@ -1964,27 +2011,214 @@ export function createMultiAgent(
   });
 
   pi.registerTool({
+    name: "subagent_interrupt",
+    label: "Interrupt Subagent",
+    description: "Request cooperative interruption of an owned capable job of any role. Receipt distinguishes request, idle acknowledgement, verified stop and unconfirmed execution. Partial work remains on disk; no resume is performed.",
+    executionMode: "sequential",
+    parameters: Type.Object({ jobId: Type.String({ minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9-]*$" }) }, { additionalProperties: false }),
+    promptGuidelines: ["Use only jobId. Acknowledgement is not process-stop proof. Unconfirmed execution retains protection; explicit subagent abort remains the termination fallback. Stale goal work can be stopped."],
+    async execute(_toolCallId, input, signal, _onUpdate, ctx) {
+      if (!input || Object.keys(input).some(key => key !== "jobId") || typeof input.jobId !== "string" ||
+          !/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(input.jobId)) throw new Error("Invalid fixed interrupt request");
+      bindGoalSession(ctx);
+      const captured = goalStore.capture();
+      const manager = ctx.sessionManager;
+      const assertOwned = () => {
+        if (manager !== goalSessionManager || signal?.aborted) throw new Error("Interrupt branch changed or request aborted");
+        const branch = goalStore.assertCurrent(captured);
+        const matches = [...collectBranchDelegation(branch).startedJobIds].filter(id => id.startsWith(input.jobId));
+        if (matches.length !== 1) throw new Error("Interrupt source must be uniquely owned by this branch's retained launch result");
+        return matches[0] as string;
+      };
+      const id = assertOwned();
+      const receipt = await interruptJob(id, () => { if (assertOwned() !== id) throw new Error("Interrupt ownership changed"); });
+      return { content: [{ type: "text" as const, text: `Interrupt ${id}: ${receipt.state}${receipt.reason ? `; ${receipt.reason}` : ""}` }], details: { jobId: id, receipt } };
+    },
+  });
+
+  pi.registerTool({
+    name: "subagent_send",
+    label: "Send Scout Message",
+    description: "Durably admit a supplemental message to an owned running RPC scout/research job. Accepted, delivered and processed are distinct runtime receipts; no authority or goal evidence changes.",
+    executionMode: "sequential",
+    parameters: SendParams,
+    promptGuidelines: [
+      "Use a stable messageId for retries. An identical retry only observes the existing receipt, even after close; a conflicting body rejects.",
+      "Messages supplement the frozen task. Processing waits for a valid tool/turn boundary and does not prove semantic obedience. Use completed follow-up tools after a job ends.",
+    ],
+    async execute(_toolCallId, input, signal, _onUpdate, ctx) {
+      if (!input || Object.keys(input).some(key => !["jobId", "messageId", "message"].includes(key)) ||
+          typeof input.jobId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(input.jobId)) throw new Error("Invalid fixed send request");
+      bindGoalSession(ctx);
+      const captured = goalStore.capture();
+      const manager = ctx.sessionManager;
+      const assertOwned = () => {
+        if (manager !== goalSessionManager || signal?.aborted) throw new Error("Message branch changed or request aborted");
+        const branch = goalStore.assertCurrent(captured);
+        const matches = [...collectBranchDelegation(branch).startedJobIds].filter(id => id.startsWith(input.jobId));
+        if (matches.length !== 1) throw new Error("Message source must be uniquely owned by this branch's retained launch result");
+        return matches[0] as string;
+      };
+      const id = assertOwned();
+      const source = readMessageSource(id);
+      const receipt = await sendJobMessage(source, input, (current, retry) => {
+        if (assertOwned() !== id) throw new Error("Message source ownership changed");
+        // A duplicate is an observation, not a fresh dispatch against today's goal.
+        if (!retry && current.goalBinding) {
+          const binding = validateGoalBinding(current.goalBinding);
+          const goal = readGoalState();
+          if (!goal || goal.status !== "active" || goal.goalId !== binding.goalId || goal.revision !== binding.goalRevision) {
+            throw new Error("Message requires the current active frozen goal revision");
+          }
+          bindGoalDispatch(goal, { ...binding, expectedRevision: binding.goalRevision });
+        }
+        return { parentSessionId: manager.getSessionId(), jobId: id,
+          ...(current.goalBinding ? { goalId: current.goalBinding.goalId, goalRevision: current.goalBinding.goalRevision, requirementIds: current.goalBinding.requirementIds } : {}) };
+      });
+      return { content: [{ type: "text" as const, text: `Message ${receipt.messageId}: ${receipt.progress}${receipt.outcome ? `; ${receipt.outcome}` : ""}` }],
+        details: { jobId: id, receipt } };
+    },
+  });
+
+  for (const kind of ["followup", "resume"] as const) for (const bound of [false, true]) {
+    const followup = kind === "followup";
+    const readSource = followup ? readFollowupSource : readResumeSource;
+    const operation = followup ? "Follow-up" : "Resume";
+    pi.registerTool({
+      name: `subagent_${kind}${bound ? "_bound" : ""}`,
+      label: followup ? (bound ? "Follow Up Bound Subagent" : "Follow Up Subagent") : (bound ? "Resume Bound Interrupted Subagent" : "Resume Interrupted Subagent"),
+      description: followup
+        ? "Fork one owned completed scout/research, reviewer/research or implementer/project job with fresh task and authority. Inherit exact role, model, thinking and current workspace; preserve source history and results."
+        : "Fork an owned, confirmed interrupted job into a new execution with fresh task and authority. Derive exact role, model, thinking and existing workspace from verified source records. Never replay historical tools or restore process memory.",
+      executionMode: "sequential",
+      parameters: (followup ? (bound ? FollowupBoundParams : FollowupParams) : (bound ? ResumeBoundParams : ResumeParams)) as any,
+      promptGuidelines: [
+        followup ? "Supply only source jobId, fresh task and summary. New completed reviewer/implementer sources require verified normal completion, inactive execution and complete paired history. Legacy completed scouts remain supported."
+          : "Supply only source jobId, fresh task and summary. Resume requires retained current-branch launch ownership, confirmed stopped execution and complete paired history.",
+        bound ? "Supply a fresh current goalBinding; old acceptance is historical." : "Only unbound sources are eligible; this tool never reads goal state.",
+        "Partial workspace changes remain. Reinspect current files and rerun relevant verification; previous approvals and tests do not authorize this run.",
+      ],
+      async execute(_toolCallId, input: any, signal, _onUpdate, ctx) {
+        const allowed = new Set(["jobId", "task", "summary", ...(bound ? ["goalBinding"] : [])]);
+        if (!input || Object.keys(input).some(key => !allowed.has(key)) ||
+            typeof input.jobId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(input.jobId) ||
+            typeof input.task !== "string" || !input.task.trim() || typeof input.summary !== "string" || !input.summary.trim() ||
+            (bound && !input.goalBinding)) throw new Error(`Invalid fixed ${kind} request`);
+        bindGoalSession(ctx);
+        const captured = goalStore.capture();
+        const manager = ctx.sessionManager;
+        const assertOwned = () => {
+          if (manager !== goalSessionManager || signal?.aborted) throw new Error(`${operation} branch changed or request aborted`);
+          const branch = goalStore.assertCurrent(captured);
+          const matches = [...collectBranchDelegation(branch).startedJobIds].filter(id => id.startsWith(input.jobId));
+          if (matches.length !== 1) throw new Error(`${operation} source must be uniquely owned by a current-branch retained launch result`);
+          return matches[0] as string;
+        };
+        const id = assertOwned();
+        const freshBinding = () => {
+          if (!bound) return undefined;
+          const goal = readGoalState();
+          if (!goal) throw new Error("goalBinding requires an active branch goal");
+          return bindGoalDispatch(goal, input.goalBinding) as GoalBinding;
+        };
+        const binding = freshBinding();
+        const source = await readSource(id);
+        if (!bound && source.snapshot.job.goalBinding !== undefined) throw new Error(`Ordinary ${kind} accepts only an unbound source`);
+        const task = normalizeTask({ agent: source.snapshot.job.agent, workspace: source.snapshot.job.mode,
+          task: input.task, summary: input.summary, model: source.model, thinking: source.thinking });
+        if (task.agent === "implementer") assertImplementerTaskSafe(task.task);
+        const assertModel = () => {
+          const model = ctx.modelRegistry?.find(source.provider, source.modelId);
+          if (!model || model.provider !== source.provider || model.id !== source.modelId ||
+              !getSupportedThinkingLevels(model).includes(source.thinking)) throw new Error(`Exact ${kind} model/thinking is unavailable or unsupported`);
+        };
+        assertModel();
+        const config = startup.findAgent(task.agent);
+        if (!config) throw new Error(`${operation} role definition is unavailable`);
+        await confirmProjectExecution(task, source.snapshot.job.cwd, source.model, ctx.hasUI,
+          (title, message) => ctx.ui.confirm(title, message));
+        const jobId = createJobId();
+        let workspace: PreparedWorkspace | undefined;
+        let feasibilityLease: LeaseHandle | undefined;
+        let implementerLeases: LeaseHandle[] | undefined;
+        let startInvoked = false;
+        let dispatchError: unknown;
+        const beforeDispatch = async () => {
+          try {
+            const current = await readSource(id);
+            if (current.fingerprint !== source.fingerprint) throw new Error(`${operation} source or current workspace changed before dispatch`);
+            assertOwned();
+            assertModel();
+            if (JSON.stringify(freshBinding()) !== JSON.stringify(binding)) throw new Error(`${operation} goal binding changed before dispatch`);
+            assertResumeLaunchLeases([feasibilityLease, ...(implementerLeases ?? []), workspace?.lease].filter(Boolean) as LeaseHandle[], jobId);
+          } catch (error) { dispatchError = error; throw error; }
+        };
+        try {
+          await beforeDispatch();
+          if (task.agent === "feasibility") feasibilityLease = await startup.acquireFeasibilityLease(jobId, signal, true);
+          // Legacy scout follow-up retains its historical workspace eligibility.
+          workspace = followup && task.agent === "scout"
+            ? { mode: "research", cwd: source.snapshot.job.cwd, sourceRoot: source.snapshot.job.sourceRoot }
+            : await borrowResumeWorkspace(source.snapshot.job, jobId, signal);
+          if (task.agent === "implementer") implementerLeases = await startup.acquireImplementerLeases(workspace.writableRoot!, jobId, signal, 0, true);
+          else if (task.workspace === "worktree") implementerLeases = [await acquireResumeWorktreeLease(workspace.writableRoot!, jobId, signal)];
+          await beforeDispatch();
+          startInvoked = true;
+          const snapshot = await startup.startJob({ id: jobId, config, task: { ...task, goalBinding: binding },
+            model: source.model, workspace, feasibilityLease, implementerLeases, guardPath: GUARD_PATH,
+            ...(followup ? { followup: source } : { resume: source }), beforeDispatch });
+          if (dispatchError) throw dispatchError;
+          // Dispatch commits ownership. Cancellation or branch changes after it must
+          // not turn a live job's retained launch receipt into a preflight error.
+          const notes: string[] = [];
+          if (binding) {
+            try { await goalStore.mutate(current => attachGoalJob(asGoalState(current), snapshot.job.id, binding), captured); }
+            catch (error) { notes.push(`Goal association was not persisted: ${error instanceof Error ? error.message : String(error)}`); }
+          }
+          return { content: [{ type: "text" as const, text: `Created ${followup ? "follow-up" : "resumed execution"} of ${id}: ${snapshotLine(snapshot)}` }],
+            details: details("start", [snapshot], { notes }) };
+        } finally {
+          // startJob owns release after invocation, including retained startup failures.
+          // A borrowed workspace is never passed to cleanupWorkspace on either path.
+          if (!startInvoked) {
+            const errors: unknown[] = [];
+            for (const release of [() => startup.releaseUnstartedLeases(implementerLeases),
+              () => startup.releasePreparedWorkspaceLease(workspace), () => startup.releaseUnstartedLease(feasibilityLease)]) {
+              try { await release(); } catch (error) { errors.push(error); }
+            }
+            if (errors.length) throw new AggregateError(errors, `${operation} preparation resource release failed`);
+          }
+        }
+      },
+    });
+  }
+
+  pi.registerTool({
     name: "subagent",
     label: "Subagent",
     description: [
       "Observe and control retained persistent scout, feasibility, reviewer, or implementer jobs.",
-      "Use the dedicated subagent_start, subagent_start_many, subagent_start_bound, or subagent_start_many_bound tool to launch a job.",
+      "Use subagent_start, subagent_start_many, subagent_start_bound, or subagent_start_many_bound for fresh tasks with an explicit model. For an owned completed scout/research, reviewer/research or implementer/project source, use the single-task subagent_followup for unbound work or subagent_followup_bound with a fresh current goalBinding. Follow-up inherits the frozen role, exact model, thinking and workspace and repeats task authorization.",
+      "For a confirmed interrupted source with retained current-branch launch ownership and verified stopped execution, use subagent_resume for an unbound source or subagent_resume_bound with a fresh current goalBinding. Resume tools inherit the verified frozen source model, thinking and workspace.",
       "Use status, wait, wait_many, result, abort, list, authorize, or stats to inspect and control retained jobs.",
-      "wait uses role-aware observation windows, returns early for completion, authorization, inactivity, or deadline, and never terminates a child.",
+      "wait defaults to 300 seconds for every role, returns early for terminal transitions, authorization, inactivity, or deadline, and never terminates a child.",
       "Default list shows every active job and the five newest finished jobs; history and filters use pages of 20 (limit and offset supported).",
     ].join(" "),
     promptSnippet:
       "Observe and control persistent background subagents",
     executionMode: "sequential",
     promptGuidelines: [
-      "Use a dedicated startup tool for non-trivial repository work: subagent_start for ordinary single work, subagent_start_many for ordinary read-only parallel work, subagent_start_bound for one goal-bound task, or subagent_start_many_bound for goal-bound read-only parallel work. Keep simple commands, single-file lookups, and genuinely narrow tasks direct.",
+      "Delegate for parallelism, context isolation, or independent review value, not complexity or file count alone. Use a dedicated startup tool when delegating: subagent_start for fresh ordinary single work, subagent_start_many for fresh ordinary read-only parallel work, subagent_start_bound for one fresh goal-bound task, or subagent_start_many_bound for fresh goal-bound read-only parallel work. For an owned completed scout/research, reviewer/research or implementer/project source, use the single-task subagent_followup for unbound work or subagent_followup_bound with a fresh current goalBinding. Keep simple commands, single-file lookups, and narrow tasks direct.",
       "Do not duplicate broad exploration already delegated to a subagent; use subagent action=wait, action=wait_many, or action=result to consume its evidence, and keep parent read/bash for narrow checks, adjudication, and final verification.",
-      "Every startup task requires an explicit model and a one-line summary. Omit thinking to preserve the selected model default.",
-      "Use the implementer agent only for an implementation plan the user approved; include the complete plan, constraints, acceptance criteria, and verification commands in its task.",
-      "After a reviewer or implementer startup result, do not edit project files in the same user turn. Adjudicate reviewer findings and send only accepted Finding IDs to a remediation implementer; /agent-mode direct is an intentional user override.",
+      "For a confirmed interrupted source with retained current-branch launch ownership and verified stopped execution, use subagent_resume for an unbound source or subagent_resume_bound with a fresh current goalBinding. Resume tools inherit the verified frozen source model, thinking and workspace. Historical tasks and approvals never authorize the new run; reinspect partial work and rerun relevant verification.",
+      "Every fresh startup task requires an explicit model and a one-line summary. Follow-up tools inherit the verified frozen exact source model. Omit thinking on fresh startup to preserve the selected model default.",
+      "Use the implementer agent only with approved scope and an implementation brief including constraints, acceptance criteria, and verification commands; clear small authorized work may use an inline brief. Formal planning depends on material risk, design decisions, or undo cost. Existing explicit task authorization covers routine scoped edits, tests, accepted remediation, and known managed deployment without repeated per-file approval. Clarify missing authorization or material new scope; an audit-only request does not authorize implementation. Follow authoritative AGENTS.md safety and dependency rules.",
+      "Parent read/search/static inspection remains available during delegation through the independent security gate. Active or pending shared workspace writers and reviewers exclude parent writes and executable checks; safe Markdown plans remain readable and writable. Unknown pending starts fail closed for effects. Terminal execution releases workflow locks, including failed history; actual process ownership and leases remain protected. /agent-mode direct is an intentional user override. Adjudicate findings before any approved remediation. Implementers self-test; reviewers remain static/read-only and identify gaps. The parent independently executes key final acceptance checks on the final working tree, including uncommitted changes, after active writer/reviewer conflicts clear. Child logs are evidence, not parent execution. Unrun required checks remain explicit gaps; avoid redundant full-suite loops without changes or failures. Plans own design, scope, acceptance, key decisions, and approval; runtime records own jobs, status, and accepted evidence. Reference runtime records at meaningful checkpoints without mirroring each job, status, or counter. Goal use remains conditional.",
+      "Post-result exploration receives at most one advisory per user turn after four successful inspection results; it is not a hard limit. Denied calls do not consume the advisory budget.",
       "When wait or status reports a pending approval, use subagent action=authorize for that job; the tool itself asks the user and records a one-shot decision.",
-      "After a dedicated startup tool returns, retain the returned job ID. wait and stall thresholds use role floors (scout 600s, reviewer/feasibility 1200s, implementer 1800s; mixed jobs use the longest). waitSeconds is raised to the floor even when 0 is passed, so prefer one wait over repeated status calls; stallSeconds: 0 disables early stalled observation return.",
-      "Use action=wait_many with one or two retained job IDs when either job needing authorization or becoming inactive should wake the parent. Use action=result with view=full only when the compact output summary is insufficient.",
+      "After a dedicated startup tool returns, retain the returned job ID. waitSeconds defaults to 300 for all roles; every finite nonnegative explicit value is honored, including 0 for a snapshot. stallSeconds independently defaults to 600; explicit nonnegative values are honored and 0 disables inactivity return.",
+      "Use action=wait_many with one or two retained job IDs to wake for new receipt progress, a newly terminal/failed job, pending approval, or inactivity. Each observation establishes its own receipt baseline. An already-terminal initial subset does not repeatedly wake the next wait. Use action=result with view=full only when the compact output summary is insufficient.",
+      "Use subagent_send for supplemental messages to an owned running RPC scout/research job. Supply only jobId, messageId and message. Stable IDs make identical retries observations, including after close. Accepted means durable admission; delivered means exact user-message correlation; processed means a successful subsequent runtime turn, not semantic obedience. Failed/unknown outcomes retain last-confirmed progress. Do not replay uncertain messages. Bound sends require the current frozen goal revision and never accept evidence.",
       "Use action=stats to inspect unique child usage from this active parent branch. It is separate from footer accounting.",
       "Use subagent action=abort only after inspecting the job and deciding it should be stopped; cancelling a wait does not stop the child.",
       "Use subagent action=list with role to filter retained jobs by delegated role.",

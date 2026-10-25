@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { assertAdmission, readControl, withControl } from "../multi-agent/control.mjs";
 
 /** Default lifetime for a parent-mediated authorization request. */
 export const APPROVAL_TIMEOUT_MS = 10 * 60 * 1000;
@@ -73,6 +74,9 @@ function responsePath(root: string, id: string): string {
 }
 
 async function publishJson(filePath: string, value: unknown): Promise<void> {
+  const dir = path.dirname(path.dirname(filePath));
+  const controlled = process.env.PI_MULTI_AGENT_CONTROL_DIR === dir || Boolean(readControl(dir));
+  assertAdmission(dir, undefined, controlled);
   await fs.promises.mkdir(path.dirname(filePath), {
     recursive: true,
     mode: 0o700,
@@ -86,7 +90,13 @@ async function publishJson(filePath: string, value: unknown): Promise<void> {
     await handle.close();
   }
   try {
-    await fs.promises.link(temporary, filePath);
+    if (controlled) {
+      await withControl(dir, () => {
+        assertAdmission(dir, undefined, true);
+        fs.linkSync(temporary, filePath);
+      });
+      assertAdmission(dir, undefined, true);
+    } else await fs.promises.link(temporary, filePath);
   } finally {
     await fs.promises.rm(temporary, { force: true });
   }
@@ -216,6 +226,7 @@ export async function createApprovalRequest(
   root: string,
   options: CreateApprovalOptions,
 ): Promise<ApprovalRequest> {
+  assertAdmission(path.dirname(root));
   const now = Date.now();
   const request: ApprovalRequest = {
     version: 1,
@@ -313,6 +324,7 @@ export async function resolveApprovalRequest(
   jobId: string,
   decision: "allow" | "deny",
 ): Promise<ApprovalResponse> {
+  assertAdmission(path.dirname(root));
   const request = await readApprovalRequest(root, requestId);
   if (request.jobId !== jobId)
     throw new Error(`Approval request ${requestId} belongs to another job`);
@@ -357,10 +369,23 @@ export async function waitForApprovalResponse(
   request: ApprovalRequest,
   signal?: AbortSignal,
 ): Promise<ApprovalResponse> {
+  const dir = path.dirname(root);
+  const controlled = process.env.PI_MULTI_AGENT_CONTROL_DIR === dir || Boolean(readControl(dir));
+  const check = () => {
+    if (signal?.aborted) throw new Error("Approval wait aborted");
+    assertAdmission(dir, signal, controlled);
+  };
   const fileName = path.basename(responsePath(root, request.id));
   for (;;) {
+    check();
     const response = await readResponse(root, request);
-    if (response) return response;
+    check();
+    if (response) {
+      if (controlled) await withControl(dir, check);
+      // Recheck after lock release: a stop published while releasing must win.
+      check();
+      return response;
+    }
     const remaining = Date.parse(request.expiresAt) - Date.now();
     if (remaining <= 0)
       throw new Error(`Approval request ${request.id} timed out`);

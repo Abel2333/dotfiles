@@ -1,0 +1,66 @@
+# Phase 6: safe continuation after confirmed interruption
+
+## Status
+- State: Completed
+- Last updated: 2026-10-25
+- Approval: The user requested the next stage after all-role interruption and its live implementer validation. This stage covers safe interrupted continuation across all four roles.
+
+## Goal / Risk
+High risk: reuse eligible interrupted context and existing workspaces in a new execution without replaying historical tool calls, reviving old approvals or overwriting retained state. Supported role/mode pairs: scout/research, reviewer/research, implementer/project, and feasibility/research, scratch and worktree.
+
+## Acceptance Criteria
+- P6-1: Add fixed ordinary/bound resume tools taking source jobId, fresh task/summary and fresh goalBinding only for the bound variant. Derive role/model/thinking/mode/cwd from verified source; no path, role, model or privilege overrides. Require current-branch retained launch ownership, a terminal explicitly interrupted source, confirmed stopped receipt and valid closed stop proof, inactive verified execution and no unresolved resource ownership. A label/ACK alone is insufficient. Resume performs no source reconciliation or stop-seal manufacture.
+- P6-2: Strictly validate bounded source JSONL/tree and Pi's effective context before official --fork with a new job/session ID. Support finalized aborted/error assistants and pre-answer user-only histories with verified frozen RPC identity. Reject truncated/pending/malformed/ambiguous histories and unanswered, duplicate, orphaned or mismatched effective tool results. Do not depend on provider synthesis of "No result provided", invent outcomes, checkpoint away ambiguity or replay old tool calls. Aborted/error partial assistant content may be omitted by official conversion and is not promised model-visible.
+- P6-3: Preserve source job/session/live/activity/control/stop seal, results, accepted evidence and workspace creator records. New execution uses new control/approval/runtime files and new-only output/usage boundaries. Ordinary resume accepts unbound sources only and does not inspect goal state; bound resume requires fresh current authority. Historical instructions, approvals, verdicts and tests do not authorize the new run.
+- P6-4: Repeat normal role task-safety and applicable authorization checks, and acquire fresh resource leases. Implementer obtains canonical writer/capacity protection; feasibility obtains its exclusive lease, plus existing workspace lifecycle and canonical writer protection where applicable. Reuse verified registered scratch/worktree directories and relative cwd; never recreate empty state or checkout/reset/stash. Borrowed-workspace failure cleanup releases only new resources and cannot delete source work. Active reuse prevents cleanup/pruning.
+- P6-5: Validate actual canonical workspace/repository/common-directory identity and capture bounded current state for the new assignment. Old metadata does not prove interruption-time content equality. Revalidate branch/source/control/model/goal/workspace and resource ownership at dispatch after async preparation. Detect ordinary dispatch-time changes with bounded Git/directory metadata and, where needed, no-follow metadata of changed paths; no raw diff/secret collection or whole-repository content snapshot. Reject unsupported/oversized/redirected state rather than silently omitting checks. New task must inspect current files and rerun relevant verification.
+- P6-6: Register resume as a launch for ownership/statistics/goal binding; pending unknown source role stays conservatively protected until resolved. Exclude both tools from every child. Preserve completed-scout follow-up, scout-only messages, all-role interruption, existing permissions/leases and300/600 defaults. No new writable-role messaging, automatic recovery/replay or model switching.
+- P6-7: Deterministic registered-tool and actual installed Pi fork/fake-provider tests prove safe historical context plus fresh task, no synthetic-success/tool replay, source/evidence immutability and new-only accounting. Cover all six role/mode pairs, resource reacquisition/rollback/cleanup protection, current state/dispatch races, invalid stop/history/ownership/binding and chained resumed sources. Full offline suite passes; two bounded reviews have no unresolved accepted blocker. Parent independently verifies final tree, applies exact managed targets and checks deployed bytes/tests; reload/live-provider status is stated accurately.
+
+## Scope / Ownership
+Primary multi-agent continuation, workspace/resource preparation, launch/jobs/types/index/ownership and tests; small focused resume/workspace helper modules are permitted. Update directly affected README, role/skill contracts and exclusions. Security policy changes are not expected; preserve existing approval and stop gates.
+
+Preserve all phases1-5 uncommitted work. Parent owns this plan, all external review artifacts, independent final checks and deployment. Implementers write project source/tests/docs only and report commands/results through retained output. Baseline: /tmp/pi-phase6-review-gezr391s/baseline + baseline.json,92 files. Do not assign children writes there or create source-tree scratch reports. No commits/staging, dependencies/system packages/services, or external mutations.
+
+## Design Decisions
+- Proposed APIs: subagent_resume({jobId,task,summary}) and subagent_resume_bound({jobId,task,summary,goalBinding}). Keep completed-scout follow-up APIs and eligibility unchanged. Resume creates a new retained execution, never reopens the old stop gate.
+- Eligible sources require explicit confirmed interruption and verified inactive execution, not arbitrary failed/legacy jobs. Reject missing legacy proof or unverifiable workspace data. Forced termination is not automatically resumable: every stop/history requirement must still pass.
+- Use installed Pi's official session projection and fork. Validate before its tolerant JSONL loader/provider conversion can silently repair a damaged source. No checkpoint-recovery feature in this release.
+- Complete actual tool cancellation/error results are valid history. Unanswered calls are not. Validate effective ancestry/compaction/context edits and tool pairing; references elsewhere in the tree do not establish a valid active projection.
+- Preserve exact effective model/thinking. User-only interrupted history can use verified frozen RPC identity; successful final assistant output is not universally required.
+- Current state is observed, not reconstructed. Dirty trees and partial files are allowed and preserved. Capture canonical Git identity/HEAD/index/status and bounded changed-path metadata without exposing contents; scratch uses canonical registered directory identity and bounded artifact metadata. Explicitly disclose that ignored/unobserved content and external editors are not controlled snapshots.
+- Fresh writer/read-only review briefs must re-inspect current files; old test results and reviewer conclusions are historical. Reacquire resources through nonmutating source eligibility, not helpers that reconcile and rewrite the old job.
+- Borrow existing workspace identity and lifecycle lease; preserve original creator metadata. New job/lease identifies the new user. Failure must not delete borrowed directories. Repeated continuation must not require the workspace creator ID to equal every later source job ID.
+
+## Approach / Budget
+Feasibility is complete and supports all modes without new dependencies. One implementer, two parallel static reviewers (requirements/authority/history and maintainability/workspaces/resources/tests), one bounded remediation round by default. Parent adjudicates concrete findings and executes final verification; plans record decisions/evidence references while runtime holds job status.
+
+## Verification
+Use existing Node/Pi tooling, actual installed Pi fork/RPC with offline providers, explicit event/dispatch barriers and fixed/fake clocks. No live network or sleep-based ordering. Provider conversion must be covered as well as pre-conversion context; fake-provider capture alone can miss synthetic results. Preserve source bytes and resource ownership through success and rejected dispatch.
+
+```nu
+with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/*.test.mjs dot_pi/agent/extensions/security/test/*.test.mjs }
+git diff --check
+```
+
+Implementer runs focused new resume/workspace/history tests and existing follow-up/interrupt/approval/lease/guard tests, changed-MJS syntax and full suite. Parent independently runs the full suite on the final reviewed tree, preflights/applies exact changed targets under ~/.pi/agent, compares bytes and runs deployed resume/fork/resource checks. Existing test-managed temporary fixtures are allowed; review reports remain parent-owned.
+
+## Exit / Limits
+All seven criteria have reviewed evidence; no accepted blocker or unconfirmed active related execution; parent acceptance and managed deployment pass. Do not claim current-session tool availability or real-provider continuation until reload and observation. Never claim Python kernel/process state restoration, historical workspace equality or automatic re-execution of interrupted commands.
+
+## Progress
+- Read-only feasibility confirmed the official fork/projection path and identified synthetic missing-result repair, mutating lease-recovery helpers and borrowed-workspace cleanup as the key boundaries.
+- Baseline captured before edits. Goal reference: multi-agent-phase6-resume-20261024 revision1, P6-1 through P6-7; runtime owns the job ledger.
+- Source implementation reports313/313 offline tests passed, including six installed-Pi fork/RPC role-mode cases. Parent generated a phase6-only patch, mapping and hashes for28 changed files (9 new), with all92 baseline hashes preserved.
+- Two reviews completed. Accepted P6R-001 (Major: post-dispatch cancellation must not hide an active writer), P6M-001 (Major: encode fixture environment isolation so documented tests run under delegates), P6M-002 (borrowed scratch prompt preserves artifacts), P6M-003 (lifecycle guidance names resume tools), and P6M-005 (tolerate only genuinely vanished unrelated lease entries).
+- P6M-004 shared-format refactoring is deferred: follow-up compatibility and resume strictness intentionally differ; extraction is not needed for this delivery and would widen the regression surface.
+- Adjudication: successful dispatch is a commit point; subsequent cancellation must preserve an owned launch receipt or verify stop before clearing pending protection. Do not assume framework retention without checking its execution path. Lease-scan ENOENT tolerance must not swallow a still-present dangling symlink or other unsafe record. Test-environment cleanup is fixture-only and must not weaken production guards.
+- One bounded remediation resolved P6R-001 and P6M-001/002/003/005. The documented full command passed321/321 inside the delegated environment without env-unset; test isolation is now fixture-owned.
+- Parent final acceptance passed321/321 with zero failures/skips, all34 final hashes and diff checks passed. A read-only probe of the real interrupted implementer source passed eligibility and preserved six hashed source metadata files.
+- Exact deployment completed for34 files (11 new); targets matched baseline/desired bytes before application and all deployed bytes match final source. Deployed focused checks passed59/59.
+- Evidence: /tmp/pi-phase6-review-gezr391s/evidence.md, phase6.patch, files-changed.json, final-manifest.sha256, parent-full.log, deployed-focused.log and real-source-probe.json. Runtime owns job dispositions/evidence, not this plan.
+- Deferred: P6M-004 format-reader extraction and the older completed-scout follow-up cancellation assertion noted by the remediator. Neither is a new resumed-writer blocker.
+- Runtime goal multi-agent-phase6-resume-20261024 completed at revision1 after final audit; all seven criteria have accepted evidence and no active/unadjudicated related jobs remain.
+- Activation: user reloaded Pi and subagent_resume is now available. Live resumed implementer 5f38659e-5ca5-4636-985e-711a7e803982 reused interrupted source844f4d6d-b75d-41b8-beb1-e184b9a1e0ba with its frozen deepseek/deepseek-flash model and project mode. It recovered the original probe's waiting mechanism from inherited history without reading the old script, read the archived partial artifact and wrote the fresh completion file.
+- Parent live verification: completion bytes exactly matched the new required prefix plus preserved artifact; all seven hashed original job/process/live/control/activity/launch/session files and the partial artifact were unchanged. Activity showed no replay of the historical waiting command. New execution completed/stopped, supervisor/child were absent and both fresh leases released. The test-only result directory was moved intact to /tmp/pi-interrupt-live.nw1FYH/resumed-probe.
+- Live scope: actual provider validation covered implementer/project; all six modes have offline installed-Pi coverage. No further reload is needed for this milestone.

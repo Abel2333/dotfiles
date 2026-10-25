@@ -5,11 +5,16 @@ description: "Orchestrate bounded delegated repository work: pre-plan investigat
 
 # Delegated Delivery
 
-Use this skill for non-trivial repository work: broad investigation, planning,
-approved implementation, and independent review. Scout and reviewer roles may
-start before plan approval; an implementer may start only after the user
-approves an implementation plan. Do not turn a simple task into a multi-agent
-workflow without a clear isolation, verification, or parallel research benefit.
+Use this skill when parallelism, context isolation, or independent review adds
+value, not because of complexity or file count alone. Scout and reviewer roles may
+start before plan approval; implementers need approved scope and implementation
+brief with acceptance criteria and checks. For clear small authorized work this
+may be inline; use `plan-first` for material risk, design decisions, or undo cost.
+Existing explicit task authorization covers routine scoped edits, tests, accepted
+remediation, and known managed deployment without repeated per-file approval.
+Clarify missing authorization or material new scope; an audit-only request does
+not authorize implementation. Follow the authoritative AGENTS.md safety and
+dependency rules.
 
 ## Parent Responsibilities
 
@@ -18,18 +23,28 @@ The parent agent owns:
 - Requirement clarification and user communication.
 - Planning and obtaining approval when approval is required.
 - Dispatching bounded work, collecting evidence, resolving conflicting findings,
-  and final acceptance.
+  and delivery, including final acceptance.
+- The parent independently executes key final acceptance checks on the final
+  working tree, including uncommitted changes, after active writer/reviewer
+  conflicts clear. Child logs are evidence, not parent execution. Unrun required
+  checks remain explicit gaps. Avoid redundant full-suite loops without changes
+  or failures.
 - Deciding which Finding IDs are accepted for remediation.
-- In strict mode, keeping project code writes delegated after a reviewer or
-  implementer starts in the current user turn. Parent-owned plan metadata is
-  limited to Markdown files below an in-worktree `plans/` directory, including
-  nested plugin plans; code files, external paths, and symlink redirects remain
-  blocked. After delegated work completes, the parent may run only the bounded
-  final integrity or syntax checks allowed by the guard. Reviewers remain
-  static/read-only and inspect implementation and recorded verification evidence;
-  implementers run the plan's executable checks. Reviewer findings go only to a
-  remediation implementer with accepted Finding IDs. `/agent-mode direct` is an
-  intentional user escape.
+- In strict mode, respecting active shared workspace conflicts: implementers,
+  writable jobs, and reviewers exclude parent project writes and executable
+  checks while active or pending. Unknown pending starts exclude effects
+  conservatively. Reads, searches, and static inspection remain available through
+  the independent security gate. Parent-owned Markdown plan metadata below an
+  in-worktree `plans/` directory remains readable and writable; code files,
+  external paths, and symlink redirects do not qualify for that exemption.
+  Terminal execution releases orchestration restrictions, including failed
+  history, while actual ownership and leases remain protected. Post-result
+  exploration receives at most one advisory per user turn rather than a hard
+  call limit; denied calls consume no advisory budget. Reviewers remain
+  static/read-only and identify gaps in recorded verification evidence;
+  implementers self-test with the delegated executable checks. Adjudicate findings before dispatching approved
+  remediation with accepted Finding IDs. `/agent-mode direct` is an intentional
+  user override of orchestration, not the independent security gate.
 
 Do not repeat broad exploration or review work that a delegated agent has already
 completed. Use the returned evidence, request a targeted follow-up only when a
@@ -50,13 +65,73 @@ A budget is a maximum, not a mandate. Omit roles that do not add evidence.
 
 ## Model Routing
 
-Every delegated task in a dedicated startup request must include an explicit
+Every delegated task in a fresh startup request must include an explicit
 `model` value. It may be the same as the parent session model; do not omit it to
 request implicit inheritance. Use `subagent_start` for ordinary single work,
 `subagent_start_many` for ordinary one-or-two-task read-only work,
 `subagent_start_bound` for a single required goal-bound task, and
 `subagent_start_many_bound` for one or two required goal-bound read-only tasks.
 The lifecycle `subagent` tool does not start jobs.
+
+For a fresh assignment after a completed scout/research, reviewer/research or
+implementer/project job, use `subagent_followup` with only its owned `jobId`, new
+`task`, and `summary`.
+Use `subagent_followup_bound` with those fields and a fresh current `goalBinding`
+when assigning goal requirements. Follow-up tools freeze the verified source
+model, thinking and workspace; they accept no model override. Ordinary follow-up
+requires an unbound source. Bound follow-up can use ordinary or bound sources,
+but historical binding and acceptance never authorize the new job. A new job
+and official Pi session fork preserve the source result; the parent reviews and
+accepts the new evidence independently. Completed sources require verified
+inactive execution and retained branch ownership. New completed reviewer/writer
+sources require normal-completion stop proof, no interruption, released source
+resources and strict paired history. Legacy completed scouts retain their history
+compatibility; completed feasibility is unsupported. Repeat fresh scope and task
+authorization: writers need approved implementation/remediation, project
+confirmation and fresh writer/capacity leases. Reviewers remain static/read-only.
+Inspect current files; old verdicts, approvals and test results are background.
+Current dirty work is preserved. Pending follow-ups protect parent effects as
+unknown roles until a retained launch establishes the role. Dispatch commits
+ownership: later cancellation or branch/goal changes preserve the retained launch
+receipt; association failures become notes. Session history does not restore
+Python kernels, processes, or external state and never replays tools. See
+[completed follow-up](../../extensions/multi-agent/README.md#completed-follow-up)
+for eligibility and history profiles.
+
+For a correction while an owned scout/research job is still running and RPC
+message-capable, use `subagent_send` with only `jobId`, stable `messageId`, and
+`message`. It supplements the frozen task and never changes model, workspace or
+goal binding. Bound jobs require their frozen goal revision and requirements
+still to match the active goal; ordinary jobs do not inspect goal state. Accepted
+means durable admission, delivered means exact user-message correlation, and
+processed means a successful subsequent runtime turn, not semantic obedience.
+ACK alone is not processing. Inspect status/result receipts; identical retries
+only observe the existing receipt, even after close. New messages reject after
+admission closes. Never automatically replay an uncertain outcome. Every child
+excludes `subagent_send`. See [running scout messages](../../extensions/multi-agent/README.md#running-scout-messages)
+for limits and unsupported states.
+
+For cooperative stopping of an owned new-capability job of any role, use
+`subagent_interrupt` with only `jobId`. Requested, acknowledged, stopped and
+unconfirmed are distinct receipts; an ACK or terminal job label does not prove
+process stop. Stale goal tasks remain stoppable. Unconfirmed execution retains
+protection; the existing explicit abort action is the verified termination
+fallback. Preserve partial files and experiment artifacts. Every child excludes
+`subagent_interrupt`. See
+[cooperative interruption](../../extensions/multi-agent/README.md#cooperative-interruption).
+
+For new work after confirmed interruption, use `subagent_resume` with only owned
+`jobId`, fresh `task` and `summary`, or `subagent_resume_bound` with a fresh current
+`goalBinding`. The source fixes role, exact model/thinking, mode and existing
+workspace. All six supported role/mode pairs are eligible only with verified
+stopped execution, complete safe history and released source resources. Ordinary
+resume requires an unbound source and never reads goal state. Old approvals,
+acceptance, verdicts and tests are historical; reinspect current files and rerun
+relevant verification. Resume creates a new execution and official session fork,
+never replays tools, repairs history, recreates missing workspaces or restores
+Python/process memory. Both tools are excluded from every child. See
+[resume after confirmed interruption](../../extensions/multi-agent/README.md#resume-after-confirmed-interruption)
+for eligibility, workspace observations and limits.
 
 Choose the value in this order:
 
@@ -95,10 +170,10 @@ workspace rules:
 - The extension validates the binding before launch and freezes it in optional
   job metadata and that child's private runtime context. A later root-goal
   revision does not steer a running child.
-- Only a retained successful fixed startup result on the active branch
+- Only a retained successful fixed launch result, including follow-up and resume, on the active branch
   establishes job ownership. Historical retained `subagent` `action: "start"`
   results remain readable for compatibility; goal metadata, lifecycle
-  observations, historical `agent_goal` queries, and fixed goal mutation results
+  observations, send receipts, historical `agent_goal` queries, and fixed goal mutation results
   neither create ownership nor let a foreign job ID pass evidence validation.
 - A terminal job is an observation, not requirement acceptance. After result
   review, the parent records an explicit accepted, rejected, or superseded
@@ -106,9 +181,11 @@ workspace rules:
   an explicit `agent_goal_reaccept` request against the current revision; the
   adapter reads its source revision from the validated job binding rather
   than accepting a model-supplied revision number.
-- The parent, not a child or hook, updates the existing plan Progress section
-  at meaningful dispatch/result-adjudication checkpoints. Do not create a
-  second todo document or use a background plan writer.
+- Plans own design, scope, acceptance, key decisions, and approval. Runtime
+  records own jobs, status, and accepted evidence. The parent references runtime
+  records in the existing plan at meaningful checkpoints without mirroring each
+  job, status, or counter. Do not create a second todo document or background
+  plan writer.
 
 This skill covers the delegated additions only. A direct task may use goal
 state, direct evidence, final audit, and completion with zero child jobs; it
@@ -124,13 +201,21 @@ does not need to load `delegated-delivery` merely to use that workflow.
   become a repository-wide audit.
 - A feasibility delegate returns a verdict, constraints, risks, a minimum viable
   direction, and open questions. It does not design an implementation program.
-- Scout and reviewer tasks may run before plan approval to gather evidence for
-  the plan; implementer tasks require an approved plan.
-- An implementer receives an approved plan for initial work. A remediation task
+- Scout and reviewer tasks may run before plan approval to gather evidence.
+  Initial implementer tasks require approved scope and implementation brief,
+  including acceptance criteria and verification commands. A remediation task
   receives only the parent-accepted Finding IDs and their required verification.
 - Start the two reviewers in parallel when the budget calls for two. Wait for both,
   then deduplicate and adjudicate findings once before remediation.
 - Ask reviewers to use `bounded-code-review` with an explicit review mode.
+- Retain returned job IDs and observe with `wait` or `wait_many`. The wait default
+  is 300 seconds for every role; finite nonnegative explicit `waitSeconds` values
+  are honored, including 0 for a snapshot. Inactivity independently defaults to
+  600 seconds; explicit `stallSeconds` values are honored and 0 disables it.
+  Approval, new receipt progress and newly terminal/error transitions return promptly. Each
+  wait establishes a fresh receipt baseline. An initially
+  terminal subset does not repeatedly wake `wait_many` while another job runs.
+  Observation expiry or cancellation never stops a child.
 - Do not ask a delegate to invoke another agent.
 
 ## Review And Remediation

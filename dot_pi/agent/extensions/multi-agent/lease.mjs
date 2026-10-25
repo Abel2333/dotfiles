@@ -262,6 +262,8 @@ export async function acquireLease(filePath, options) {
     try {
       existing = await readLease(filePath);
     } catch (error) {
+      // A short-lived mutex may be released after link reports EEXIST but before this read.
+      if (error?.code === "ENOENT" && Date.now() <= deadline) continue;
       throw new Error(
         `Cannot verify existing lease ${options.name}: ${error instanceof Error ? error.message : String(error)}`,
       );

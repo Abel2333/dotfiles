@@ -226,6 +226,7 @@ export async function inspectGitState(cwd: string): Promise<GitState | null> {
     const resolvedCwd = await fs.promises.realpath(cwd);
     const relativeCwd = path.relative(repoRoot, resolvedCwd);
     const statusResult = await run("git", [
+      "--no-optional-locks",
       "-C",
       repoRoot,
       "status",

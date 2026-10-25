@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { testChildEnv } from "./child-env.mjs";
 import {
   acquireLease,
   leaseReference,
@@ -55,18 +56,14 @@ async function waitForProcess(child) {
   return new Promise((resolve) => child.once("close", resolve));
 }
 
-async function runDriver(root, source, env = {}) {
+async function runDriver(root, source, env = {}, inheritedEnv = process.env) {
   const driver = path.join(root, `driver-${Date.now()}-${Math.random()}.ts`);
   await fs.promises.writeFile(driver, source);
-  const childEnv = {
-    ...process.env,
+  const childEnv = testChildEnv({
     PI_CODING_AGENT_DIR: path.join(root, "agent"),
     PI_OFFLINE: "1",
     ...env,
-  };
-  for (const [name, value] of Object.entries(childEnv)) {
-    if (value === undefined) delete childEnv[name];
-  }
+  }, inheritedEnv);
   const result = spawnSync(
     "pi",
     ["--no-extensions", "--extension", driver, "--list-models"],
@@ -79,6 +76,32 @@ async function runDriver(root, source, env = {}) {
   assert.equal(result.status, 0, result.stderr || result.stdout);
   return result;
 }
+
+test("legacy driver isolates inherited delegated control and security environment before explicit overrides", async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-ma-inherited-env-"));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }));
+  const inherited = { ...process.env };
+  const names = ["PI_MULTI_AGENT_ROLE", "PI_MULTI_AGENT_MODE", "PI_MULTI_AGENT_JOB_ID", "PI_MULTI_AGENT_CONTROL_DIR",
+    "PI_MULTI_AGENT_SOURCE_ROOT", "PI_MULTI_AGENT_WRITABLE_ROOT", "PI_MULTI_AGENT_RUNTIME_ROOT", "PI_MULTI_AGENT_FOLLOWUP",
+    "PI_MULTI_AGENT_GOAL_CONTEXT_PATH", "PI_SECURITY_APPROVAL_DIR", "PI_SECURITY_LOG_DIR", "PI_SECURITY_POLICY_HOME"];
+  for (const name of names) inherited[name] = path.join(root, "foreign", name);
+  const output = path.join(root, "isolated.json");
+  const result = await runDriver(root, `
+    import * as fs from "node:fs";
+    import assert from "node:assert/strict";
+    import childGuard from ${JSON.stringify(CHILD_GUARD_PATH)};
+    for (const name of ${JSON.stringify(names.filter(name => !["PI_MULTI_AGENT_ROLE", "PI_MULTI_AGENT_MODE"].includes(name)))}) assert.equal(process.env[name], undefined, name);
+    assert.equal(process.env.PI_MULTI_AGENT_ROLE, "scout");
+    assert.equal(process.env.PI_MULTI_AGENT_MODE, "research");
+    let handler;
+    childGuard({ on(name, fn) { if (name === "tool_call") handler = fn; } });
+    assert.equal((await handler({ toolName: "write", input: { path: "file" } }, { cwd: ${JSON.stringify(root)} })).block, true);
+    fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({ ok: true }));
+    export default function() {}
+  `, { PI_MULTI_AGENT_ROLE: "scout", PI_MULTI_AGENT_MODE: "research" }, inherited);
+  assert(fs.existsSync(output), result.stderr || result.stdout);
+  assert.deepEqual(JSON.parse(await fs.promises.readFile(output, "utf8")), { ok: true });
+});
 
 function fixtureSourceRepository() {
   const candidates = [process.env.PI_MULTI_AGENT_TEST_REPO, EXTENSION_ROOT].filter(
@@ -414,12 +437,12 @@ test("Pi-loaded integration boundaries", { concurrency: 1 }, async (t) => {
       ]) {
         assert.equal(result.tools.includes(tool), false, tool);
       }
-      for (const tool of ["subagent_start", "subagent_start_many", "subagent_start_bound", "subagent_start_many_bound"]) {
+      for (const tool of ["subagent_start", "subagent_start_many", "subagent_start_bound", "subagent_start_many_bound", "subagent_followup", "subagent_followup_bound", "subagent_resume", "subagent_resume_bound"]) {
         assert.equal(result.tools.includes(tool), false, tool);
       }
       assert.equal(
         result.excluded,
-        "subagent,agent_goal,agent_goal_set,agent_goal_revise,agent_goal_record,agent_goal_reaccept,agent_goal_complete,agent_goal_abandon,subagent_start,subagent_start_many,subagent_start_bound,subagent_start_many_bound",
+        "subagent,agent_goal,agent_goal_set,agent_goal_revise,agent_goal_record,agent_goal_reaccept,agent_goal_complete,agent_goal_abandon,subagent_start,subagent_start_many,subagent_start_bound,subagent_start_many_bound,subagent_followup,subagent_followup_bound,subagent_resume,subagent_resume_bound,subagent_send,subagent_interrupt",
       );
       assert.equal(result.role, "implementer");
       assert.equal(result.mode, "project");

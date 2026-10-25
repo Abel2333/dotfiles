@@ -157,6 +157,10 @@ const startupNames = [
   "subagent_start_many",
   "subagent_start_bound",
   "subagent_start_many_bound",
+  "subagent_followup",
+  "subagent_followup_bound",
+  "subagent_resume",
+  "subagent_resume_bound",
 ];
 const startupTools = startupNames.map((name) => tools.get(name));
 if (!lifecycle || Object.values(goalTools).some((tool) => !tool) || startupTools.some((tool) => !tool)) {
@@ -388,12 +392,16 @@ export default function() {}
     "agent_goal_revise",
     "agent_goal_set",
     "subagent",
+    "subagent_followup",
+    "subagent_followup_bound",
+    "subagent_interrupt",
     "subagent_metrics",
+    "subagent_send",
     "subagent_start",
     "subagent_start_bound",
     "subagent_start_many",
     "subagent_start_many_bound",
-  ]);
+  ].concat(["subagent_resume", "subagent_resume_bound"]).sort());
   assert.deepEqual(
     result.strictEvidence.map((item) => item.name),
     [
@@ -401,6 +409,10 @@ export default function() {}
       "subagent_start_many",
       "subagent_start_bound",
       "subagent_start_many_bound",
+      "subagent_followup",
+      "subagent_followup_bound",
+      "subagent_resume",
+      "subagent_resume_bound",
     ],
   );
   for (const item of result.strictEvidence) {

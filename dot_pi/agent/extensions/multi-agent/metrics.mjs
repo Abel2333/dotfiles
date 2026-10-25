@@ -1,3 +1,4 @@
+import { continuationProvenance, newExecutionEntryFilter } from "./continuation-boundary.mjs";
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 
@@ -552,6 +553,7 @@ function sanitizeJobMetadata(value, directoryName) {
     startedAt: toIsoUtc(record.startedAt),
     endedAt: toIsoUtc(record.endedAt),
     requestedThinking: safeThinking(record.thinking),
+    continuation: record.continuation === undefined ? undefined : continuationProvenance(record.continuation) ?? null,
     exitCode: finiteNumber(record.exitCode),
     hasStopReason: typeof record.stopReason === "string" && record.stopReason.length > 0,
     hasErrorMessage: typeof record.errorMessage === "string" && record.errorMessage.length > 0,
@@ -766,7 +768,7 @@ async function collectActivity(jobDir, scan, truncation, testHooks) {
   return result;
 }
 
-async function collectSessions(jobDir, scan, truncation, testHooks) {
+async function collectSessions(jobDir, scan, truncation, testHooks, metadata) {
   const result = {
     assistantMessages: 0,
     durationValues: [],
@@ -811,6 +813,7 @@ async function collectSessions(jobDir, scan, truncation, testHooks) {
         result.filesCapped += 1;
         partial = true;
       }
+      const isNewEntry = newExecutionEntryFilter(metadata.continuation, metadata.id);
       const parsed = parseJsonLines(
         read.text,
         read.capped,
@@ -818,6 +821,7 @@ async function collectSessions(jobDir, scan, truncation, testHooks) {
         scan,
         truncation,
         (value) => {
+          if (!isNewEntry(value)) return;
           const entryValue = asRecord(value);
           const message = asRecord(entryValue?.message);
           if (entryValue?.type !== "message" || message?.role !== "assistant") return;
@@ -1022,7 +1026,7 @@ async function collectJobMetrics(candidate, now, scan, truncation, testHooks) {
   };
   const [activity, sessions, approvals, security] = await Promise.all([
     collectActivity(jobDir, scan, truncation, testHooks),
-    collectSessions(jobDir, scan, truncation, testHooks),
+    collectSessions(jobDir, scan, truncation, testHooks, metadata),
     collectApprovals(jobDir, now, scan, truncation, testHooks),
     collectSecurity(jobDir, scan, truncation, testHooks),
   ]);
@@ -1063,6 +1067,7 @@ async function collectJobMetrics(candidate, now, scan, truncation, testHooks) {
     startedAt: metadata.startedAt,
     endedAt: metadata.endedAt,
     requestedThinking: metadata.requestedThinking,
+    ...(metadata.continuation ? { continuation: metadata.continuation } : {}),
     timing,
     usage: {
       source: usageSource,

@@ -1,6 +1,10 @@
 LICENSE
 README.md
 
+# Workflow plans belong to the source repository, not the deployed runtime.
+plans
+.pi/agent/extensions/multi-agent/plans
+
 # pi auth.json contains plaintext API keys set by `pi /login`. Keep it
 # machine-local; never sync it (even encrypted) to the dotfiles repo.
 .pi/agent/auth.json

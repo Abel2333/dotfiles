@@ -2,7 +2,11 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { readControl, withControl, updateInterrupt } from "./control.mjs";
+import { executionProof, sealExecutionStop, processEvidence, signalManagedExecutions } from "./execution.mjs";
 import { releaseLease } from "./lease.mjs";
+import { ScoutRpcExecution } from "./scout-rpc.mjs";
+import { finishMailbox } from "./mailbox.mjs";
 import {
   sanitizeBounded,
   serializeBoundedActivity,
@@ -147,6 +151,9 @@ let job = await readJson(files.job);
 let live = await readJson(files.live);
 let launch;
 let child;
+let rpc;
+let rpcFailure;
+let textBlocks = [];
 let childOutcome;
 let childClosed = true;
 let abortRequested = false;
@@ -325,6 +332,19 @@ async function handleEvent(event) {
     return;
   }
 
+  if (event.type === "message_start" && event.message?.role === "assistant") textBlocks = [];
+  if (event.type === "message_update" && event.assistantMessageEvent) {
+    const delta = event.assistantMessageEvent;
+    if (delta.type === "text_delta" || delta.type === "text_end") {
+      textBlocks[delta.contentIndex] = delta.type === "text_end"
+        ? truncateText(delta.content, 64 * 1024)
+        : truncateText((textBlocks[delta.contentIndex] ?? "") + delta.delta, 64 * 1024);
+      live.partialAssistantOutput = truncateText(textBlocks.join(""), 64 * 1024);
+      scheduleLive();
+    }
+    return;
+  }
+
   if (event.type === "message_update" && event.message?.role === "assistant") {
     live.partialAssistantOutput = truncateText(
       contentText(event.message.content),
@@ -391,6 +411,12 @@ async function handleEvent(event) {
     return;
   }
 
+  if (event.type === "agent_settled") {
+    await appendActivity("agent_settled", { summary: event.aborted ? "agent settled after abort" : "agent settled" });
+    await flushLive();
+    return;
+  }
+
   if (event.type === "agent_end") {
     await appendActivity("agent_end", { summary: "agent finished" });
     live.activity = "finishing";
@@ -408,6 +434,10 @@ async function waitForReady() {
 }
 
 function killChildGroup(signal) {
+  if (job.interruptCapability) {
+    signalManagedExecutions(job, signal);
+    return;
+  }
   if (!child?.pid) return;
   try {
     process.kill(-child.pid, signal);
@@ -421,6 +451,11 @@ function killChildGroup(signal) {
 }
 
 async function applyAbortRequest() {
+  if (job.interruptCapability) await withControl(jobDir, control => {
+    control.admission = "closed";
+    if (control.interruption) control.interruption.method = "explicit-abort";
+  });
+  if (job.transport === "rpc") await finishMailbox(jobDir, "Job abort requested");
   const now = new Date().toISOString();
   live.state = "aborting";
   live.activity = "aborting";
@@ -429,7 +464,7 @@ async function applyAbortRequest() {
   await flushLive();
   killChildGroup("SIGTERM");
   forceKillTimer = setTimeout(() => {
-    if (!childClosed) killChildGroup("SIGKILL");
+    killChildGroup("SIGKILL");
   }, 5000);
 }
 
@@ -455,7 +490,7 @@ async function terminateChildAfterFailure() {
 process.on("SIGTERM", queueAbortRequest);
 process.on("SIGINT", queueAbortRequest);
 process.on("exit", () => {
-  if (child && !childClosed) killChildGroup("SIGKILL");
+  if (!job.interruptCapability && child && !childClosed) killChildGroup("SIGKILL");
 });
 
 async function finalize(exitCode, spawnError) {
@@ -464,6 +499,17 @@ async function finalize(exitCode, spawnError) {
   if (finalizationPromise) return finalizationPromise;
   finalizationPromise = (async () => {
     const outcome = finalOutcome;
+    if (abortRequested && job.interruptCapability) {
+      const deadline = Date.now() + 5000;
+      while (executionProof(job).state === "live" && Date.now() < deadline) await sleep(25);
+      if (executionProof(job).state === "live") {
+        killChildGroup("SIGKILL");
+        const killedDeadline = Date.now() + 1000;
+        while (executionProof(job).state === "live" && Date.now() < killedDeadline) await sleep(25);
+      }
+    }
+    if (rpc) await rpc.finish("RPC execution ended before confirmed processing");
+    else if (job.transport === "rpc") await finishMailbox(jobDir, "RPC execution did not start");
     if (forceKillTimer) clearTimeout(forceKillTimer);
     await writeChain;
     await flushLive();
@@ -471,7 +517,7 @@ async function finalize(exitCode, spawnError) {
 
     const stopReason = live.stopReason;
     let state;
-    if (abortRequested || stopReason === "aborted") state = "aborted";
+    if (abortRequested || readControl(jobDir)?.interruption || stopReason === "aborted") state = "aborted";
     else if (
       !outcome.spawnError &&
       outcome.exitCode === 0 &&
@@ -498,6 +544,18 @@ async function finalize(exitCode, spawnError) {
       stopReason,
       errorMessage,
     });
+    if (job.interruptCapability) await withControl(jobDir, control => { control.admission = "closed"; });
+    const proof = job.interruptCapability ? await sealExecutionStop(job) : executionProof(job);
+    if (job.interruptCapability) {
+      await withControl(jobDir, control => {
+        control.admission = "closed";
+        if (control.interruption) Object.assign(control.interruption, proof.state === "stopped"
+          ? { state: "stopped", stoppedAt: new Date().toISOString(), lastEvidence: "Supervised Pi and all registered groups verified quiescent" }
+          : { state: "unconfirmed", reason: `Managed execution ${proof.state}; leases retained` });
+        if (control.completion && proof.state === "stopped") control.completion.state = "stopped";
+      });
+      if (proof.state !== "stopped") { finalized = true; return; }
+    }
     let leaseError;
     for (const lease of [...(job.leases ?? [])].reverse()) {
       try {
@@ -509,7 +567,10 @@ async function finalize(exitCode, spawnError) {
         );
       }
     }
-    if (leaseError) throw leaseError;
+    if (leaseError) {
+      if (job.interruptCapability) await updateInterrupt(jobDir, { cleanupError: String(leaseError.message).slice(0, 1000) });
+      throw leaseError;
+    }
     finalized = true;
   })();
   try {
@@ -523,7 +584,7 @@ try {
   await waitForReady();
   await writeChain;
 
-  if (abortRequested) {
+  if (abortRequested || readControl(jobDir)?.interruption) {
     await finalize(143);
   } else {
     launch = await readJson(files.launch);
@@ -540,11 +601,14 @@ try {
     if (abortRequested) {
       throw new Error("Subagent launch was aborted before child spawn");
     }
+    if (job.interruptCapability) await withControl(jobDir, control => {
+      control.executions.push({ id: "pi", phase: "preparing" });
+    });
     child = spawn(launch.command, launch.args, {
       cwd: launch.cwd,
       detached: true,
       shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [launch.transport === "rpc" ? "pipe" : "ignore", "pipe", "pipe"],
       env: { ...process.env, ...launch.env },
     });
     childClosed = false;
@@ -564,15 +628,44 @@ try {
     });
 
     const processRecord = await readJson(files.process);
+    if (job.interruptCapability) await withControl(jobDir, control => {
+      const evidence = processEvidence(child.pid);
+      if (!evidence) throw new Error("Pi process identity unavailable");
+      Object.assign(control.executions.find(item => item.id === "pi"), evidence, { phase: "admitted" });
+    });
     await atomicWriteJson(files.process, {
       ...processRecord,
       childPid: child.pid,
       childStartToken: await waitForProcStartToken(child.pid),
+      transport: launch.transport,
+      role: job.agent,
+      mode: job.mode,
       updatedAt: new Date().toISOString(),
     });
 
     let buffer = "";
-    child.stdout.on("data", (chunk) => {
+    if (launch.transport === "rpc") {
+      rpc = new ScoutRpcExecution({ child, job, launch,
+        onEvent: event => enqueue(() => handleEvent(event)),
+        onReady: identity => enqueue(async () => {
+          // Pi rewrites argv to its process title. Tie its RPC identity to the spawned PID/start token.
+          const record = await readJson(files.process);
+          await atomicWriteJson(files.process, { ...record, rpcSessionId: identity.sessionId });
+          await writeJob({ rpcIdentity: identity, sessionPath: identity.sessionFile });
+        }),
+        onFailure: error => {
+          rpcFailure ??= error;
+          if (job.interruptCapability) {
+            void updateInterrupt(jobDir, { state: "unconfirmed", reason: error.message.slice(0, 1000) });
+            return;
+          }
+          killChildGroup("SIGTERM");
+          if (!forceKillTimer) forceKillTimer = setTimeout(() => {
+            if (!childClosed) killChildGroup("SIGKILL");
+          }, 5000);
+        },
+      });
+    } else child.stdout.on("data", (chunk) => {
       let text = chunk.toString();
       if (discardingOversizedLine) {
         const newline = text.indexOf("\n");
@@ -628,6 +721,10 @@ try {
       }
     });
 
+    if (rpc) {
+      try { await rpc.start(); }
+      catch (error) { rpcFailure ??= error; throw error; }
+    }
     const outcome = await childOutcome;
     if (buffer.trim()) {
       try {
@@ -636,9 +733,19 @@ try {
         // Ignore a final incomplete JSON event.
       }
     }
-    await finalize(outcome.code, outcome.error);
+    await finalize(outcome.code, rpcFailure ?? outcome.error);
   }
 } catch (error) {
-  await terminateChildAfterFailure();
+  if (job.interruptCapability && child && !child.pid) {
+    const failedSpawn = await childOutcome;
+    if (failedSpawn?.error) await withControl(jobDir, control => {
+      const record = control?.executions.find(item => item.id === "pi");
+      if (record?.phase === "preparing") Object.assign(record, { phase: "not-spawned", reason: "spawn-failed" });
+    });
+  }
+  if (job.interruptCapability && child && !childClosed) {
+    await updateInterrupt(jobDir, { state: "unconfirmed", reason: String(error.message).slice(0, 1000) });
+    await childOutcome;
+  } else await terminateChildAfterFailure();
   await finalize(1, error instanceof Error ? error : new Error(String(error)));
 }

@@ -22,6 +22,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { readControl } from "../multi-agent/control.mjs";
 import { createApprovalRequest, waitForApprovalResponse } from "./approval";
 import { evaluate, type MatchedRule } from "./engine/evaluate";
 import { parseRules, type RulesConfig } from "./engine/rules";
@@ -210,11 +211,15 @@ async function handleToolCall(
 	}
 
 	// ask
-	if (!ctx.hasUI) {
+	if (!ctx.hasUI || process.env.PI_MULTI_AGENT_ROLE) {
 		const approvalRoot = process.env.PI_SECURITY_APPROVAL_DIR;
 		const jobId = process.env.PI_MULTI_AGENT_JOB_ID;
 		const role = process.env.PI_MULTI_AGENT_ROLE;
 		if (approvalRoot && jobId && role === "implementer") {
+			const controlDir = process.env.PI_MULTI_AGENT_CONTROL_DIR;
+			if (controlDir && (approvalRoot !== join(controlDir, "approvals") || readControl(controlDir)?.jobId !== jobId)) {
+				return { block: true, reason: "Delegated approval binding is invalid" };
+			}
 			const request = await createApprovalRequest(approvalRoot, {
 				jobId,
 				ruleName: matched.name,

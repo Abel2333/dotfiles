@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { testChildEnv } from "./child-env.mjs";
 
 const EXTENSION_ROOT = path.dirname(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -76,11 +77,10 @@ async function runDriver(root, source) {
     "pi",
     ["--no-extensions", "--extension", driver, "--list-models"],
     {
-      env: {
-        ...process.env,
+      env: testChildEnv({
         PI_CODING_AGENT_DIR: path.join(root, "agent"),
         PI_OFFLINE: "1",
-      },
+      }),
       encoding: "utf8",
       timeout: 30000,
     },
@@ -337,22 +337,22 @@ fs.writeFileSync(resultPath, JSON.stringify({
     reason: "terminal",
     stalledJobIds: [],
     pendingApprovalJobIds: [],
-    waitSeconds: 600,
+    waitSeconds: 300,
     stallSeconds: 0,
   });
   assert.deepEqual(result.zeroWait, {
     reason: "terminal",
     stalledJobIds: [],
     pendingApprovalJobIds: [],
-    waitSeconds: 600,
+    waitSeconds: 0,
     stallSeconds: 0,
   });
   assert.deepEqual(result.manyWait, {
     reason: "terminal",
     stalledJobIds: [],
     pendingApprovalJobIds: [],
-    waitSeconds: 1200,
-    stallSeconds: 1200,
+    waitSeconds: 300,
+    stallSeconds: 600,
   });
   assert.deepEqual(result.manyJobs, [firstId, secondId]);
   assert.equal(result.updateCount, 1);
@@ -366,12 +366,16 @@ fs.writeFileSync(resultPath, JSON.stringify({
     "agent_goal_revise",
     "agent_goal_set",
     "subagent",
+    "subagent_followup",
+    "subagent_followup_bound",
+    "subagent_interrupt",
     "subagent_metrics",
+    "subagent_send",
     "subagent_start",
     "subagent_start_bound",
     "subagent_start_many",
     "subagent_start_many_bound",
-  ]);
+  ].concat(["subagent_resume", "subagent_resume_bound"]).sort());
   assert.match(result.metricsText, /Subagent metrics: returned 2\/2 selected job\(s\), matched 2\./);
   assert.equal(result.metrics.selection.sample.returned, 2);
   const metricsSchema = JSON.parse(result.metricsSchema);
@@ -506,6 +510,8 @@ multiAgent({
 const registeredTool = registeredTools.get("subagent");
 fs.writeFileSync(resultPath, JSON.stringify({
   guidelines: registeredTool.promptGuidelines,
+  description: registeredTool.description,
+  startupGuidelines: registeredTools.get("subagent_start").promptGuidelines,
   toolNames: [...registeredTools.keys()].sort(),
 }));
 `,
@@ -520,22 +526,47 @@ fs.writeFileSync(resultPath, JSON.stringify({
     "agent_goal_revise",
     "agent_goal_set",
     "subagent",
+    "subagent_followup",
+    "subagent_followup_bound",
+    "subagent_interrupt",
     "subagent_metrics",
+    "subagent_send",
     "subagent_start",
     "subagent_start_bound",
     "subagent_start_many",
     "subagent_start_many_bound",
-  ]);
+  ].concat(["subagent_resume", "subagent_resume_bound"]).sort());
   assert.ok(Array.isArray(result.guidelines));
   const delegationDefault = result.guidelines.find(
     (line) => /dedicated startup tool/.test(line) && /subagent_start/.test(line),
   );
   assert.ok(
     delegationDefault,
-    "a lifecycle guideline must route non-trivial repository work to a dedicated fixed startup tool",
+    "a lifecycle guideline must select delegation for its value and identify fixed startup tools",
   );
-  assert.match(delegationDefault, /non-trivial repository work/);
-  assert.match(delegationDefault, /narrow tasks direct/);
+  assert.match(delegationDefault, /parallelism, context isolation, or independent review/);
+  assert.match(delegationDefault, /complexity or file count alone/);
+  const verification = result.guidelines.join(" ");
+  assert.match(verification, /parent independently executes key final acceptance checks/);
+  assert.match(verification, /including uncommitted changes/);
+  assert.match(verification, /Child logs are evidence, not parent execution/);
+  assert.match(verification, /Unrun required checks remain explicit gaps/);
+  for (const guidance of [result.description, result.guidelines.join(" "), result.startupGuidelines.join(" ")]) {
+    assert.match(guidance, /subagent_followup\b/);
+    assert.match(guidance, /subagent_followup_bound\b/);
+    assert.match(guidance, /owned completed scout/);
+    assert.match(guidance, /single-task/);
+    assert.match(guidance, /fresh.*explicit model/i);
+    assert.match(guidance, /follow-up.*inherit.*frozen.*model/i);
+  }
+  for (const guidance of [result.description, result.guidelines.join(" ")]) {
+    assert.match(guidance, /subagent_resume\b/);
+    assert.match(guidance, /subagent_resume_bound\b/);
+    assert.match(guidance, /confirmed interrupted/);
+    assert.match(guidance, /current-branch.*ownership/);
+    assert.match(guidance, /resume.*inherit.*verified frozen.*model, thinking and workspace/i);
+    assert.match(guidance, /fresh current goalBinding/);
+  }
   const noDuplicate = result.guidelines.find((line) =>
     /do not duplicate broad exploration/i.test(line),
   );
@@ -564,10 +595,15 @@ import * as fs from "node:fs";
 import multiAgent from ${JSON.stringify(INDEX_PATH)};
 process.env.PI_MULTI_AGENT_ROLE = "";
 let toolHandler;
+let resultHandler;
 const commands = {};
 const notices = [];
 multiAgent({
-  on(name, handler) { if (name === "tool_call") toolHandler = handler; },
+  on(name, handler) {
+    if (name === "tool_call") toolHandler = handler;
+    if (name === "tool_result") resultHandler = handler;
+  },
+  sendMessage() { throw new Error("Advisories must not schedule messages or turns"); },
   registerTool() {},
   registerCommand(name, command) { commands[name] = command; },
 });
@@ -580,7 +616,10 @@ const ctx = {
   ui: { notify(message, level) { notices.push({ message, level }); } },
   sessionManager: { getBranch() { return branch; } },
 };
+const terminalWrite = (await toolHandler({ toolName: "edit", input: { path: "src/file.ts" } }, ctx)) ?? null;
+branch.push({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "pending-review", name: "subagent_start", arguments: { agent: "reviewer", task: "review" } }] } });
 const strict = await toolHandler({ toolName: "edit", input: { path: "src/file.ts" } }, ctx);
+const activeRead = (await toolHandler({ toolName: "read", input: { path: "src/file.ts" } }, ctx)) ?? null;
 const plansWrite = (await toolHandler({ toolName: "write", input: { path: "plans/note.md" } }, ctx)) ?? null;
 await commands["agent-mode"].handler("", ctx);
 await commands["agent-mode"].handler("direct", ctx);
@@ -591,13 +630,23 @@ branch = [
   { type: "message", id: "feasibility-start", message: { role: "toolResult", toolCallId: "feasibility-start", toolName: "subagent", details: { action: "start", jobs: [{ job: { id: "feasibility-job", agent: "feasibility", state: "completed" } }] } } },
 ];
 const explorationCalls = [];
-for (let index = 0; index < 5; index += 1) {
+const advisoryResults = [];
+const deniedResults = [];
+const sourceResult = { toolName: "read", input: { path: "src/file.ts" }, isError: false, content: [{ type: "text", text: "source evidence" }], structuredContent: { source: true }, details: { retained: true }, usage: { input: 1 } };
+for (let index = 0; index < 12; index += 1) {
   const outcome = await toolHandler({ toolName: "read", input: { path: "src/file.ts" } }, ctx);
   explorationCalls.push(outcome ?? null);
+  deniedResults.push((await resultHandler({ ...sourceResult, isError: true }, ctx)) ?? null);
+  const update = await resultHandler(sourceResult, ctx);
+  advisoryResults.push(update ? { ...sourceResult, ...update } : null);
 }
 fs.writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({
   commandNames: Object.keys(commands).sort(),
   strict,
+  terminalWrite,
+  activeRead,
+  advisoryResults,
+  deniedResults,
   plansWrite,
   direct: direct ?? null,
   explorationCalls,
@@ -610,9 +659,18 @@ fs.writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({
   assert.equal(result.strict.block, true);
   assert.equal(result.plansWrite, null);
   assert.equal(result.direct, null);
-  assert.deepEqual(result.explorationCalls.slice(0, 4), [null, null, null, null]);
-  assert.equal(result.explorationCalls[4]?.block, true);
-  assert.match(result.explorationCalls[4].reason, /targeted scout/i);
+  assert.equal(result.terminalWrite, null);
+  assert.equal(result.activeRead, null);
+  assert.deepEqual(result.explorationCalls, Array(12).fill(null));
+  assert.deepEqual(result.deniedResults, Array(12).fill(null));
+  assert.equal(result.advisoryResults.filter(Boolean).length, 1);
+  const advisory = result.advisoryResults[4];
+  assert.equal(advisory.content[0].text, "source evidence");
+  assert.match(advisory.content[1].text, /targeted scout/i);
+  assert.deepEqual(advisory.structuredContent, { source: true });
+  assert.deepEqual(advisory.details, { retained: true });
+  assert.deepEqual(advisory.usage, { input: 1 });
+  assert.equal(advisory.isError, false);
   assert.match(result.notices[0].message, /Parent agent mode: strict/);
   assert.match(result.notices[1].message, /set to direct/);
 });

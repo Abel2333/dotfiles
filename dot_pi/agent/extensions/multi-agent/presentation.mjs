@@ -64,6 +64,11 @@ function observationMarker(snapshot, observation) {
 }
 
 function nextAction(snapshot, observation) {
+  if (snapshot.interruption?.state === "unconfirmed" ||
+      (snapshot.job.interruptCapability && ["completed", "failed", "aborted", "orphaned"].includes(snapshot.job.state) && snapshot.execution?.state !== "stopped")) {
+    return "stop unconfirmed; retain protection and use explicit abort for verified termination";
+  }
+  if (snapshot.interruption && snapshot.interruption.state !== "stopped") return "observe interruption; admission is closed";
   const approval = snapshot.pendingApprovals?.[0];
   if (approval) {
     return `authorize jobId=${snapshot.job.id} requestId=${approval.id}`;
@@ -79,7 +84,7 @@ function nextAction(snapshot, observation) {
   }
   if (snapshot.job.state === "failed" || snapshot.job.state === "orphaned") {
     if (snapshot.job.agent === "implementer") {
-      return "start a continuation implementer with the approved plan; parent project edits remain blocked";
+      return "inspect retained changes and error details; consider a continuation implementer with the approved plan";
     }
     if (snapshot.job.agent === "reviewer") {
       return "adjudicate findings and send accepted Finding IDs to a remediation implementer";
@@ -126,6 +131,26 @@ function formatRecentActivity(snapshot) {
   })}`;
 }
 
+function compactMessaging(messaging) {
+  if (!messaging) return "";
+  if (messaging.availability === "unavailable") return " messages=unavailable";
+  const receipts = messaging.receipts;
+  const failed = receipts.filter(item => item.outcome === "failed").length;
+  const unknown = receipts.filter(item => item.outcome === "unknown").length;
+  const recent = receipts.slice(-2).map(item => `${oneLine(item.messageId, 40)}:${item.progress}${item.ack ? `/ack:${item.ack}` : ""}${item.outcome ? `/${item.outcome}` : ""}`).join(",");
+  return ` messages=${oneLine(`${messaging.admission} total=${receipts.length} failed=${failed} unknown=${unknown} +${Math.max(0, receipts.length - 2)} older [${recent}] detail=result/full`, 240)}`;
+}
+
+/** Render every retained public receipt for explicit detail views, excluding private envelope and authority fields. */
+export function formatMessagingDetail(messaging) {
+  if (!messaging) return "";
+  if (messaging.availability === "unavailable") return "message metadata: unavailable";
+  return [
+    `message admission: ${messaging.admission}`,
+    ...messaging.receipts.map(item => `message ${item.messageId}: ${item.progress}${item.ack ? ` (RPC ${item.ack})` : ""}${item.outcome ? `; ${item.outcome}: ${oneLine(item.reason, 240)}` : ""}`),
+  ].join("\n");
+}
+
 /** Render one compact job line without session paths, raw arguments, or output. */
 export function formatCompactSnapshot(snapshot, observation) {
   const job = snapshot.job;
@@ -141,7 +166,10 @@ export function formatCompactSnapshot(snapshot, observation) {
   const goalText = goal
     ? ` goal=${oneLine(goal.goalId, 96)}@${number(goal.goalRevision)}`
     : "";
-  return `job=${job.id} agent=${job.agent} state=${job.state}${goalText} elapsed=${formatDuration(snapshot.elapsedMs)} activity=${activity} usage=${formatUsage(live.usage)}${marker ? ` observation=${marker}` : ""}${approvalText}${errorText} next=${nextAction(snapshot, observation)}`;
+  const messageText = compactMessaging(snapshot.messaging);
+  const stopText = snapshot.interruption ? ` interrupt=${oneLine(snapshot.interruption.state, 40)}` : "";
+  const executionText = job.interruptCapability ? ` execution=${oneLine(snapshot.execution?.state ?? "unverified", 40)}` : "";
+  return `job=${job.id} agent=${job.agent} state=${job.state}${stopText}${executionText}${goalText} elapsed=${formatDuration(snapshot.elapsedMs)} activity=${activity} usage=${formatUsage(live.usage)}${marker ? ` observation=${marker}` : ""}${approvalText}${errorText}${messageText} next=${nextAction(snapshot, observation)}`;
 }
 
 /** Render compact one-line-per-job content for status and observation actions. */
@@ -165,6 +193,8 @@ export function formatResultContent(snapshot, output, view) {
   const rendered = view === "full" ? output : summarizeResultOutput(output);
   return [
     formatCompactSnapshot(snapshot),
+    ...(view === "full" && snapshot.interruption ? [`interrupt evidence: ${oneLine(JSON.stringify(snapshot.interruption), 2048)}`] : []),
+    ...(view === "full" && snapshot.messaging ? [formatMessagingDetail(snapshot.messaging)] : []),
     "",
     `activity cursor: ${number(snapshot.nextCursor)}`,
     formatRecentActivity(snapshot),

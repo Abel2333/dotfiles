@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { testChildEnv } from "../../multi-agent/test/child-env.mjs";
 
 const SECURITY_ROOT = path.dirname(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -20,14 +21,13 @@ async function runDriver(root, source, env = {}) {
     "pi",
     ["--no-extensions", "--extension", driver, "--list-models"],
     {
-      env: {
-        ...process.env,
+      env: testChildEnv({
         HOME: path.join(root, "isolated-home"),
         PI_CODING_AGENT_DIR: path.join(root, "agent"),
         PI_SECURITY_LOG_DIR: path.join(root, "agent", "logs"),
         PI_OFFLINE: "1",
         ...env,
-      },
+      }),
       encoding: "utf8",
       timeout: 30_000,
     },
@@ -45,6 +45,11 @@ async function createGateFixture(root) {
     "runtime.mjs",
   );
   await fs.promises.cp(SECURITY_ROOT, securityDir, { recursive: true });
+  const controlDir = path.join(agentDir, "extensions", "multi-agent");
+  await fs.promises.mkdir(controlDir, { recursive: true });
+  for (const name of ["control.mjs", "mailbox.mjs", "lease.mjs"]) {
+    await fs.promises.copyFile(path.join(SECURITY_ROOT, "../multi-agent", name), path.join(controlDir, name));
+  }
   await fs.promises.mkdir(path.dirname(runtimePath), { recursive: true });
   await fs.promises.writeFile(
     path.join(agentDir, "security-rules.toml"),
@@ -76,13 +81,12 @@ export default function() {}`,
     "pi",
     ["--no-extensions", "--extension", driver, "--list-models"],
     {
-      env: {
-        ...process.env,
+      env: testChildEnv({
         HOME: path.join(root, "isolated-home"),
         PI_CODING_AGENT_DIR: fixture.agentDir,
         PI_SECURITY_LOG_DIR: path.join(root, "logs"),
         PI_OFFLINE: "1",
-      },
+      }),
       encoding: "utf8",
       timeout: 30_000,
     },
@@ -335,6 +339,33 @@ export default function() {}`,
     "utf8",
   );
   assert.match(log, /parent-approved/);
+});
+
+test("delegated non-implementer ask refuses even when RPC reports hasUI", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-security-delegated-ui-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "agent"), { recursive: true });
+  fs.writeFileSync(path.join(root, "agent", "security-rules.toml"), '[[bash]]\nname = "ask-echo"\ncmd = "echo"\ndecision = "ask"\nreason = "confirm echo"\n');
+  const output = path.join(root, "result.json");
+  await runDriver(root, `
+import fs from 'node:fs';
+import { registerGate } from ${JSON.stringify(GATE_PATH)};
+let handler, asked = 0;
+registerGate({ on(name, value) { if (name === 'tool_call') handler = value; } });
+const results = [];
+for (const role of ['scout', 'reviewer', 'feasibility']) {
+  process.env.PI_MULTI_AGENT_ROLE = role;
+  results.push(await handler({ toolName: 'bash', input: { command: 'echo hello' } }, {
+    ...${fakeContext(root)}, hasUI: true, ui: { notify() {}, async confirm() { asked++; return true; } },
+  }));
+}
+fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({ results, asked }));
+export default function() {}
+`, { PI_MULTI_AGENT_JOB_ID: "delegated-ui", PI_SECURITY_APPROVAL_DIR: "" });
+  const result = JSON.parse(fs.readFileSync(output, "utf8"));
+  assert.equal(result.asked, 0);
+  assert.equal(result.results.length, 3);
+  assert(result.results.every(item => item.block === true));
 });
 
 test("preference hints preserve the existing tool result and never override protected rules", async (t) => {

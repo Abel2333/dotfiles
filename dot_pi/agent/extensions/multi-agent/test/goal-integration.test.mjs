@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { testChildEnv } from "./child-env.mjs";
 
 const EXTENSION_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const INDEX_PATH = path.join(EXTENSION_ROOT, "index.ts");
@@ -19,16 +20,11 @@ async function runDriver(root, source) {
     "pi",
     ["--no-extensions", "--extension", driver, "--list-models"],
     {
-      env: {
-        ...process.env,
+      env: testChildEnv({
         TMPDIR: "/tmp",
         PI_CODING_AGENT_DIR: path.join(root, "agent"),
         PI_OFFLINE: "1",
-        PI_MULTI_AGENT_ROLE: "",
-        PI_MULTI_AGENT_MODE: "",
-        PI_MULTI_AGENT_RUNTIME_ROOT: "",
-        PI_MULTI_AGENT_GOAL_CONTEXT_PATH: "",
-      },
+      }),
       encoding: "utf8",
       timeout: 30000,
     },
@@ -432,6 +428,7 @@ const frozenAfterMutationChecks = JSON.parse(fs.readFileSync(frozenPath, "utf8")
 const childHandlers = new Map();
 Object.assign(process.env, launch.env);
 childGuard({
+  registerTool() {},
   on(name, handler) {
     const values = childHandlers.get(name) ?? [];
     values.push(handler);
@@ -523,7 +520,7 @@ fs.writeFileSync(output, JSON.stringify({
   runtimeCacheWriteReason,
   frozenAfterMutationChecks,
   launchGoalEnv: launch.env.PI_MULTI_AGENT_GOAL_CONTEXT_PATH,
-  launchInitialTask: launch.args.at(-1),
+  launchInitialTask: launch.initialPrompt,
   launchPrompt: fs.readFileSync(path.join(launchJobDir, "runtime", "prompt.md"), "utf8"),
   childFirstCount: childFirst.messages.filter((message) => message.customType === "multi-agent-goal-reminder").length,
   childRetryCount: childRetry.messages.filter((message) => message.customType === "multi-agent-goal-reminder").length,

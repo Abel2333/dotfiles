@@ -1,3 +1,4 @@
+import type { readFollowupSource, readResumeSource } from "./jobs";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -106,11 +107,15 @@ function dynamicInstructions(
     );
   } else if (task.workspace === "worktree") {
     lines.push(
-      "This is a detached Git worktree based on HEAD. Changes are experimental and must not be committed or merged.",
+      workspace.borrowed
+        ? "This is an existing registered experimental workspace. Preserve all current partial changes; do not checkout, reset, stash, commit or merge."
+        : "This is a detached Git worktree based on HEAD. Changes are experimental and must not be committed or merged.",
     );
   } else if (task.workspace === "scratch") {
     lines.push(
-      "Use the original source only as read-only reference. Build the minimal independent experiment in the scratch root.",
+      workspace.borrowed
+        ? "Use the original source only as read-only reference. Preserve all current partial artifacts in the scratch root. Continue the existing experiment; do not clear or recreate its workspace."
+        : "Use the original source only as read-only reference. Build the minimal independent experiment in the scratch root.",
     );
   }
 
@@ -175,6 +180,8 @@ export async function prepareAgentLaunch(options: {
   model: string;
   workspace: PreparedWorkspace;
   guardPath: string;
+  followup?: Awaited<ReturnType<typeof readFollowupSource>>;
+  resume?: Awaited<ReturnType<typeof readResumeSource>>;
 }): Promise<LaunchConfig> {
   const {
     jobId,
@@ -196,26 +203,40 @@ export async function prepareAgentLaunch(options: {
     workspace,
   });
 
+  const followup = options.resume ?? options.followup;
+  const snapshotPath = followup ? path.join(dirs.runtimeRoot, "source-session.jsonl") : undefined;
+  if (followup) {
+    await fs.promises.writeFile(snapshotPath!, followup.bytes, { flag: "wx", mode: 0o400 });
+  }
+  const currentAssignment = followup
+    ? `\n# Current follow-up assignment\nAll inherited tasks, goal bindings, and acceptance records are historical context only. The assignment below and this run's runtime goal context are authoritative. Prior authorization does not carry forward. External processes and Python kernel memory are not restored.\nTask: ${task.task}\n${task.goalBinding ? "Use only the current runtime goal binding." : "This run is unbound; no historical goal binding authorizes this task."}\n`
+    : "";
+  const continuationInstructions = followup
+    ? `\n# Fresh continuation authority\nThis is a new execution ${options.resume ? "after confirmed interruption" : "after completed work"}. Historical tool calls are context only; never automatically replay them. Old approvals, reminders, reviewer verdicts and test results are historical and do not authorize this run. Inspect the current files and rerun relevant verification for this assignment within your role's permissions. Reviewers remain static/read-only and identify checks for the parent or implementer to rerun. Scouts never execute tests. ${options.resume || task.agent !== "scout" ? "The workspace was checked using bounded current metadata, not a historical content snapshot. " : ""}Ignored/unobserved content and external editors are not controlled by participating-agent leases. Python kernels, processes and external state are not restored. Finalized aborted/error partial assistant text and thinking may be omitted by provider conversion.\n`
+    : "";
   const promptPath = path.join(dirs.runtimeRoot, "prompt.md");
-  const prompt = `${config.systemPrompt}\n${dynamicInstructions(task, workspace)}\n`;
+  const prompt = `${config.systemPrompt}\n${dynamicInstructions(task, workspace)}\n${currentAssignment}${continuationInstructions}`;
   await fs.promises.writeFile(promptPath, prompt, {
     encoding: "utf8",
     mode: 0o600,
   });
 
+  const rpc = true;
   const sessionName = `[subagent:${task.agent}] ${task.task.replace(/\s+/g, " ").slice(0, 80)}`;
   const piArgs = [
     "--mode",
-    "json",
-    "-p",
+    rpc ? "rpc" : "json",
+    ...(rpc ? [] : ["-p"]),
     "--session-dir",
     sessionDir,
     "--session-id",
     jobId,
+    ...(snapshotPath ? ["--fork", snapshotPath] : []),
     "--name",
     sessionName,
+    ...(followup ? ["--provider", followup.provider] : []),
     "--model",
-    model,
+    followup?.modelId ?? model,
     ...(task.thinking ? ["--thinking", task.thinking] : []),
     "--tools",
     toolsFor(task).join(","),
@@ -225,12 +246,15 @@ export async function prepareAgentLaunch(options: {
     guardPath,
     "--append-system-prompt",
     promptPath,
-    `Task: ${task.task}`,
+    ...(rpc ? [] : [`Task: ${task.task}`]),
   ];
   const invocation = getPiInvocation(piArgs);
 
   return {
     jobId,
+    transport: rpc ? "rpc" : "json",
+    ...(rpc ? { initialPrompt: `Task: ${task.task}` } : {}),
+    ...(followup ? { expectedIdentity: { provider: followup.provider, modelId: followup.modelId, thinking: followup.thinking } } : {}),
     command: invocation.command,
     args: invocation.args,
     cwd: workspace.cwd,
@@ -247,6 +271,8 @@ export async function prepareAgentLaunch(options: {
       PI_MULTI_AGENT_WRITABLE_ROOT: workspace.writableRoot ?? "",
       PI_MULTI_AGENT_RUNTIME_ROOT: dirs.runtimeRoot,
       PI_MULTI_AGENT_JOB_ID: jobId,
+      PI_MULTI_AGENT_CONTROL_DIR: jobDir,
+      PI_MULTI_AGENT_FOLLOWUP: followup ? "1" : "",
       PI_MULTI_AGENT_GOAL_CONTEXT_PATH: goalContextPath ?? "",
       PI_SECURITY_APPROVAL_DIR:
         task.agent === "implementer" ? path.join(jobDir, "approvals") : "",

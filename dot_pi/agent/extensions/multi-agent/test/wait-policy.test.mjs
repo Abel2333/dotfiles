@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_STALL_SECONDS,
-  MIN_WAIT_SECONDS,
+  DEFAULT_WAIT_SECONDS,
   evaluateObservation,
   normalizeWaitJobIds,
   observeSnapshots,
@@ -27,45 +27,113 @@ function snapshot(id, state = "running", options = {}) {
   };
 }
 
-test("wait policy resolves role defaults and raises short waits", () => {
-  assert.equal(resolveWaitSeconds(["scout"]), 600);
-  assert.equal(resolveWaitSeconds(["reviewer"]), 1200);
-  assert.equal(resolveWaitSeconds(["feasibility"]), 1200);
-  assert.equal(resolveWaitSeconds(["implementer"]), 1800);
-  assert.equal(resolveWaitSeconds(["scout", "implementer"]), 1800);
-  assert.equal(resolveWaitSeconds(["scout"], 300), 600);
-  assert.equal(resolveWaitSeconds(["reviewer"], 300), 1200);
-  assert.equal(resolveWaitSeconds(["scout", "implementer"], 1200), 1800);
-  assert.equal(resolveWaitSeconds(["implementer"], 3600), 3600);
-  assert.equal(resolveWaitSeconds(["unknown"], 300), MIN_WAIT_SECONDS);
-  assert.equal(resolveWaitSeconds(["unknown"], 3600), 3600);
-  assert.throws(() => resolveWaitSeconds(["scout"], -1), /finite non-negative/);
+test("wait wakes on new interruption evidence and a repeated receipt establishes a fresh baseline", async () => {
+  let now = 0;
+  const initial = { ...snapshot("job"), interruption: { state: "requested" } };
+  const next = { ...initial, interruption: { state: "unconfirmed", reason: "noncooperative tool" } };
+  const options = { refresh: async () => [next], wait: async ms => { now += ms; }, now: () => now, waitSeconds: 2, stallSeconds: 0 };
+  const first = await observeSnapshots({ ...options, initialSnapshots: [initial] });
+  assert.equal(first.reason, "interrupt-progress");
+  const repeated = await observeSnapshots({ ...options, initialSnapshots: first.snapshots });
+  assert.equal(repeated.reason, "deadline");
 });
 
-test("explicit waitSeconds zero is raised to the role floor", () => {
-  assert.equal(resolveWaitSeconds(["scout"], 0), 600);
-  assert.equal(resolveWaitSeconds(["reviewer"], 0), 1200);
-  assert.equal(resolveWaitSeconds(["feasibility"], 0), 1200);
-  assert.equal(resolveWaitSeconds(["implementer"], 0), 1800);
-  assert.equal(resolveWaitSeconds(["scout", "implementer"], 0), 1800);
-  assert.equal(resolveWaitSeconds(["unknown"], 0), MIN_WAIT_SECONDS);
+test("wait and wait_many wake only for receipt progress newer than their initial baseline", async () => {
+  for (const many of [false, true]) {
+    let now = 0;
+    const running = { ...snapshot("scout"), messaging: { revision: 1, admission: "open", receipts: [{ messageId: "one", progress: "accepted" }] } };
+    const progressed = { ...running, messaging: { ...running.messaging, revision: 2, receipts: [{ messageId: "one", progress: "delivered" }] } };
+    const group = item => many ? [snapshot("old", "completed"), item] : [item];
+    const observation = await observeSnapshots({ initialSnapshots: group(running), refresh: async () => group(progressed),
+      wait: async ms => { now += ms; }, now: () => now, waitSeconds: 3, stallSeconds: 0 });
+    assert.equal(observation.reason, "message-progress");
+    const repeat = await observeSnapshots({ initialSnapshots: observation.snapshots, refresh: async () => observation.snapshots,
+      wait: async ms => { now += ms; }, now: () => now, waitSeconds: 2, stallSeconds: 0 });
+    assert.equal(repeat.reason, "deadline");
+  }
 });
 
-test("stall policy floors explicit values by the selected roles", () => {
-  assert.equal(resolveStallSeconds(["scout"], undefined), 600);
-  assert.equal(resolveStallSeconds(["reviewer"], undefined), 1200);
-  assert.equal(resolveStallSeconds(["feasibility"], undefined), 1200);
-  assert.equal(resolveStallSeconds(["implementer"], undefined), 1800);
-  assert.equal(resolveStallSeconds(["scout", "implementer"], undefined), 1800);
-  assert.equal(resolveStallSeconds(["scout"], 0), 0);
-  assert.equal(resolveStallSeconds(["scout"], 30), 600);
-  assert.equal(resolveStallSeconds(["reviewer"], 30), 1200);
-  assert.equal(resolveStallSeconds(["implementer"], 900), 1800);
-  assert.equal(resolveStallSeconds(["implementer"], 3600), 3600);
-  assert.equal(resolveStallSeconds(["unknown"], 30), DEFAULT_STALL_SECONDS);
-  assert.equal(resolveStallSeconds(["unknown"], 900), 900);
-  assert.equal(resolveStallSeconds([], undefined), DEFAULT_STALL_SECONDS);
-  assert.throws(() => resolveStallSeconds(["scout"], -1), /finite non-negative/);
+test("unavailable messaging metadata establishes a stable wait baseline without repeat wakes", async () => {
+  let now = 0;
+  const running = { ...snapshot("scout"), messaging: { revision: 1, admission: "open", receipts: [{ messageId: "one", progress: "accepted" }] } };
+  const unavailable = () => ({ ...snapshot("scout"), messaging: { availability: "unavailable", admission: "unavailable", receipts: [] } });
+  const options = { refresh: async () => [unavailable()], wait: async ms => { now += ms; }, now: () => now, waitSeconds: 2, stallSeconds: 0 };
+  const first = await observeSnapshots({ ...options, initialSnapshots: [running] });
+  assert.equal(first.reason, "message-progress");
+  for (let i = 0; i < 2; i++) {
+    const repeat = await observeSnapshots({ ...options, initialSnapshots: first.snapshots });
+    assert.equal(repeat.reason, "deadline");
+    assert.equal(repeat.snapshots[0].messaging.availability, "unavailable");
+  }
+});
+
+test("phase1 waits default to 300 seconds with independent inactivity and explicit values", () => {
+  for (const role of ["scout", "reviewer", "feasibility", "implementer"]) {
+    assert.equal(resolveWaitSeconds([role]), 300);
+    assert.equal(resolveStallSeconds([role]), 600);
+    for (const value of [0, 0.5, 30, 300, 3600]) {
+      assert.equal(resolveWaitSeconds([role], value), value);
+      assert.equal(resolveStallSeconds([role], value), value);
+    }
+    for (const value of [-1, NaN, Infinity, "30", null]) {
+      assert.throws(() => resolveWaitSeconds([role], value), /finite non-negative/);
+      assert.throws(() => resolveStallSeconds([role], value), /finite non-negative/);
+    }
+  }
+});
+
+test("phase1 zero wait is a snapshot and does not refresh or change the child", async () => {
+  const running = snapshot("running");
+  const result = await observeSnapshots({
+    initialSnapshots: [running],
+    now: () => 0,
+    waitSeconds: resolveWaitSeconds(["implementer"], 0),
+    stallSeconds: 0,
+    wait: async () => { throw new Error("must not wait"); },
+    refresh: async () => { throw new Error("must not refresh"); },
+  });
+  assert.equal(result.reason, "deadline");
+  assert.equal(running.job.state, "running");
+});
+
+test("phase1 wait_many wakes on each newly terminal job but not an initial terminal subset", async () => {
+  for (const state of ["completed", "failed", "aborted", "orphaned"]) {
+    const running = snapshot("second");
+    let now = 0;
+    let refreshes = 0;
+    const result = await observeSnapshots({
+      initialSnapshots: [snapshot("first"), running],
+      now: () => now,
+      waitSeconds: 3,
+      stallSeconds: 0,
+      wait: async (ms) => { now += ms; },
+      refresh: async () => { refreshes += 1; return [snapshot("first", state), running]; },
+    });
+    assert.equal(result.reason, "terminal", state);
+    assert.equal(refreshes, 1, state);
+    const next = await observeSnapshots({
+      initialSnapshots: result.snapshots,
+      now: () => now,
+      waitSeconds: 2,
+      stallSeconds: 0,
+      wait: async (ms) => { now += ms; },
+      refresh: async () => { refreshes += 1; return result.snapshots; },
+    });
+    assert.equal(next.reason, "deadline", state);
+    assert.equal(refreshes, 3, state);
+    assert.equal(running.job.state, "running");
+  }
+});
+
+test("wait policy uses role-independent defaults for mixed and legacy roles", () => {
+  for (const roles of [["scout", "implementer"], ["unknown"], []]) {
+    assert.equal(resolveWaitSeconds(roles), DEFAULT_WAIT_SECONDS);
+    assert.equal(resolveWaitSeconds(roles, 300), 300);
+    assert.equal(resolveWaitSeconds(roles, 0), 0);
+    assert.equal(resolveStallSeconds(roles), DEFAULT_STALL_SECONDS);
+    assert.equal(resolveStallSeconds(roles, 30), 30);
+    assert.equal(resolveStallSeconds(roles, 0), 0);
+  }
 });
 
 test("wait_many job references are deduplicated and bounded", () => {
@@ -126,16 +194,16 @@ test("observation evaluates terminal, approval, stall, and deadline wake conditi
   });
 });
 
-test("stall observation floors the threshold by the observed role", async () => {
+test("stall observation honors an explicit short threshold", async () => {
   const running = snapshot("slow", "running", { agent: "reviewer" });
-  let now = 700_000;
+  let now = 29_000;
   let waits = 0;
   const result = await observeSnapshots({
     initialSnapshots: [running],
     refresh: async () => [running],
     wait: async () => {
       waits += 1;
-      now = 1_200_000;
+      now = 30_000;
     },
     now: () => now,
     waitSeconds: 1800,
@@ -144,21 +212,21 @@ test("stall observation floors the threshold by the observed role", async () => 
 
   assert.equal(waits, 1);
   assert.equal(result.reason, "stall");
-  assert.equal(result.stallSeconds, 1200);
+  assert.equal(result.stallSeconds, 30);
   assert.deepEqual(result.stalledJobIds, ["slow"]);
 });
 
-test("wait_many uses the longest stall floor across observed roles", async () => {
+test("wait_many uses the same explicit inactivity threshold across roles", async () => {
   const scout = snapshot("scout-first", "running", { agent: "scout" });
   const implementer = snapshot("impl-second", "running", { agent: "implementer" });
-  let now = 1_199_000;
+  let now = 59_000;
   let waits = 0;
   const result = await observeSnapshots({
     initialSnapshots: [scout, implementer],
     refresh: async () => [scout, implementer],
     wait: async () => {
       waits += 1;
-      now = 1_800_000;
+      now = 60_000;
     },
     now: () => now,
     waitSeconds: 3600,
@@ -167,7 +235,7 @@ test("wait_many uses the longest stall floor across observed roles", async () =>
 
   assert.equal(waits, 1);
   assert.equal(result.reason, "stall");
-  assert.equal(result.stallSeconds, 1800);
+  assert.equal(result.stallSeconds, 60);
   assert.deepEqual(result.stalledJobIds, ["scout-first", "impl-second"]);
 });
 
@@ -241,7 +309,7 @@ test("stallSeconds zero observes through the deadline", async () => {
   assert.equal(running.job.state, "running");
 });
 
-test("wait_many observation uses one refresh loop until all jobs are terminal", async () => {
+test("wait_many ignores initial terminal subsets until another job completes", async () => {
   const first = snapshot("first");
   const second = snapshot("second", "completed");
   const completedFirst = snapshot("first", "completed");
