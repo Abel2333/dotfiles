@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { initializeControl, readControl } from "../control.mjs";
 import {
   acquireLease,
   leaseReference,
@@ -104,6 +105,7 @@ async function createFixture(root, name, childCode, options = {}) {
       createdAt: now,
       updatedAt: now,
       leases: leases.map((lease) => leaseReference(lease)),
+      ...(options.interruptCapability ? { interruptCapability: 1 } : {}),
     })}\n`,
   );
   await fs.promises.writeFile(
@@ -126,6 +128,7 @@ async function createFixture(root, name, childCode, options = {}) {
       line.repeat(count),
     );
   }
+  if (options.interruptCapability) initializeControl(jobDir, id);
   await fs.promises.writeFile(
     path.join(jobDir, "launch.json"),
     `${JSON.stringify({
@@ -198,6 +201,55 @@ test("Supervisor lifecycle and limits", { concurrency: 1 }, async (t) => {
   t.after(async () => {
     for (const fixture of fixtures) await terminateFixture(fixture);
     await fs.promises.rm(root, { recursive: true, force: true });
+  });
+
+  await t.test("trusted parent disappearance closes only the owned supervisor", async () => {
+    const artifact = path.join(root, "owner-loss-artifact");
+    const fixture = await createFixture(root, "owner-loss",
+      `require("node:fs").writeFileSync(${JSON.stringify(artifact)}, "partial");setInterval(()=>{},1000);`,
+      { interruptCapability: true, withLease: true });
+    const unrelated = await createFixture(root, "unrelated-owner",
+      `setInterval(()=>{},1000);`, { interruptCapability: true });
+    fixtures.push(fixture, unrelated);
+    const parent = spawn(NODE, ["-e", "setInterval(()=>{},1000)"]);
+    await new Promise((resolve, reject) => { parent.once("spawn", resolve); parent.once("error", reject); });
+    t.after(() => { try { parent.kill("SIGKILL"); } catch {} });
+    await fs.promises.writeFile(path.join(fixture.jobDir, "parent-owner.json"), JSON.stringify({
+      version: 1, parentTaskId: "11111111-1111-4111-8111-111111111111",
+      parentPid: parent.pid, parentStartToken: procStartToken(parent.pid),
+      sessionId: "fixture", branchId: "fixture:1",
+    }));
+    await Promise.all([fixture, unrelated].map(item => fs.promises.writeFile(path.join(item.jobDir, "launch.ready"), "ready\n")));
+    const owned = await waitFor(async () => {
+      const record = await readJson(path.join(fixture.jobDir, "process.json"));
+      return record?.childPid ? record : undefined;
+    });
+    const other = await waitFor(async () => {
+      const record = await readJson(path.join(unrelated.jobDir, "process.json"));
+      return record?.childPid ? record : undefined;
+    });
+    process.kill(parent.pid, "SIGTERM");
+    await waitForSupervisor(fixture.supervisor);
+    await waitFor(() => !processRunning(owned.childPid));
+    assert.equal(fs.readFileSync(artifact, "utf8"), "partial");
+    assert.equal(readControl(fixture.jobDir).admission, "closed");
+    assert.equal((await readJson(path.join(fixture.jobDir, "job.json"))).state, "aborted");
+    assert.equal(processRunning(other.childPid), true);
+  });
+
+  await t.test("malformed owner metadata fails closed without signalling another fixture", async () => {
+    const fixture = await createFixture(root, "bad-owner", `setInterval(()=>{},1000);`, { interruptCapability: true });
+    const unrelated = await createFixture(root, "bad-owner-unrelated", `setInterval(()=>{},1000);`, { interruptCapability: true });
+    fixtures.push(fixture, unrelated);
+    await fs.promises.writeFile(path.join(fixture.jobDir, "parent-owner.json"), "{broken");
+    await Promise.all([fixture, unrelated].map(item => fs.promises.writeFile(path.join(item.jobDir, "launch.ready"), "ready\n")));
+    await waitForSupervisor(fixture.supervisor);
+    const other = await waitFor(async () => {
+      const record = await readJson(path.join(unrelated.jobDir, "process.json"));
+      return record?.childPid ? record : undefined;
+    });
+    assert.equal(readControl(fixture.jobDir).admission, "closed");
+    assert.equal(processRunning(other.childPid), true);
   });
 
   await t.test(

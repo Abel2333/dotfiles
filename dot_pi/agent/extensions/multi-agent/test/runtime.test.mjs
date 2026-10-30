@@ -394,7 +394,7 @@ fs.writeFileSync(resultPath, JSON.stringify({
     reason: "terminal",
     stalledJobIds: [],
     pendingApprovalJobIds: [],
-    waitSeconds: 0,
+    waitSeconds: 300,
     stallSeconds: 0,
   });
   assert.deepEqual(result.manyWait, {
@@ -416,6 +416,7 @@ fs.writeFileSync(resultPath, JSON.stringify({
   assert.equal(result.updateCount, 1);
   assert.match(result.statsText, /Subagent stats: 2\/2 retained job\(s\) from this active branch\./);
   assert.deepEqual(result.registeredToolNames, [
+    "agent_authorization",
     "agent_goal",
     "agent_goal_abandon",
     "agent_goal_complete",
@@ -423,6 +424,8 @@ fs.writeFileSync(resultPath, JSON.stringify({
     "agent_goal_record",
     "agent_goal_revise",
     "agent_goal_set",
+    "agent_plan_authorize",
+    "agent_task_authorize",
     "subagent",
     "subagent_followup",
     "subagent_followup_bound",
@@ -533,7 +536,7 @@ fs.writeFileSync(livePath, JSON.stringify({ ...live, partialAssistantOutput: "HE
 fs.writeFileSync(jobDir + "/process.json", JSON.stringify({ supervisorPid: process.pid }));
 const runningSummary = await registeredTool.execute("running-summary", { action: "result", jobId: completedId }, undefined, undefined, ctx);
 const runningFull = await registeredTool.execute("running-full", { action: "result", jobId: completedId, view: "full", cursor: 1 }, undefined, undefined, ctx);
-const runningWait = await registeredTool.execute("running-wait", { action: "wait", jobId: completedId, waitSeconds: 0, stallSeconds: 0 }, undefined, undefined, ctx);
+const runningWait = await registeredTool.execute("running-wait", { action: "status", jobId: completedId }, undefined, undefined, ctx);
 fs.writeFileSync(resultPath, JSON.stringify({
   runningSummaryText: text(runningSummary),
   runningSummaryDetails: runningSummary.details,
@@ -569,7 +572,7 @@ fs.writeFileSync(resultPath, JSON.stringify({
   assert.match(result.runningFullText, /activity cursor: 2/);
   assert.match(result.runningFullText, /2 assistant_message verified result/);
   assert.doesNotMatch(result.runningFullText, /1 tool_start/);
-  assert.equal(result.runningWaitText, `job=${completedId} agent=scout state=running`);
+  assert.match(result.runningWaitText, new RegExp(`job=${completedId} agent=scout state=running`));
 });
 
 // Tool registration is the session-wide exposure path: every new session that
@@ -602,6 +605,7 @@ fs.writeFileSync(resultPath, JSON.stringify({
   );
   const result = JSON.parse(await fs.promises.readFile(resultPath, "utf8"));
   assert.deepEqual(result.toolNames, [
+    "agent_authorization",
     "agent_goal",
     "agent_goal_abandon",
     "agent_goal_complete",
@@ -609,6 +613,8 @@ fs.writeFileSync(resultPath, JSON.stringify({
     "agent_goal_record",
     "agent_goal_revise",
     "agent_goal_set",
+    "agent_plan_authorize",
+    "agent_task_authorize",
     "subagent",
     "subagent_followup",
     "subagent_followup_bound",
@@ -740,10 +746,11 @@ fs.writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({
   );
   const result = JSON.parse(await fs.promises.readFile(resultPath, "utf8"));
   assert.ok(result.commandNames.includes("agent-mode"));
+  assert.ok(result.commandNames.includes("agent-task"));
   assert.equal(result.strict.block, true);
   assert.equal(result.plansWrite, null);
   assert.equal(result.direct, null);
-  assert.equal(result.terminalWrite, null);
+  assert.equal(result.terminalWrite.block, true);
   assert.equal(result.activeRead, null);
   assert.deepEqual(result.explorationCalls, Array(12).fill(null));
   assert.deepEqual(result.deniedResults, Array(12).fill(null));

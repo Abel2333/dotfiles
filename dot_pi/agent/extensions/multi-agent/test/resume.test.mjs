@@ -22,6 +22,11 @@ for (const [role, mode] of modes) test(`registered resume reacquires ${role}/${m
       if (options.task.agent === "implementer") {
         assert.equal(options.implementerLeases.length, 2);
         await assert.rejects(() => acquireImplementerLeases(repo, "contender", undefined, 0, true), /held/);
+        assert(options.planGrant, "resume carries the selected grant");
+        assert.equal(options.planGrant.kind, "light");
+        assert.equal(options.planGrant.projectRoot, repo);
+        assert.deepEqual(options.planGrant.writeScopes.map(item => item.path), [repo]);
+        assert.equal(options.planGrant.workspace, "project");
       }
       if (options.task.agent === "feasibility") {
         assert.equal(options.feasibilityLease.jobId, options.id);
@@ -44,7 +49,7 @@ for (const [role, mode] of modes) test(`registered resume reacquires ${role}/${m
     const second = (await call("subagent_resume", { ...input, jobId: first.job.id })).details.jobs[0];
     assert.equal(second.job.continuation.sourceJobId, first.job.id);
     assert.equal(checked, 2);
-    assert.equal(confirmations, ${role === "implementer" ? 2 : 0});
+    assert.equal(confirmations, ${role === "implementer" ? 1 : 0});
     assert.deepEqual(bytes(source), original);
     if (source.job.workspace) {
       assert.equal(fs.readFileSync(path.join(agent, "multi-agent", "workspaces.json"), "utf8"), registry);
@@ -74,7 +79,7 @@ test("resume schemas and ownership are closed; ordinary resume never reads goals
       process.env.PI_MULTI_AGENT_ROLE = role; process.env.PI_MULTI_AGENT_MODE = "research";
       let handler;
       childGuard({ registerTool() {}, on(name, fn) { if (name === "tool_call") handler = fn; } });
-      for (const toolName of ["subagent_resume", "subagent_resume_bound"]) assert.equal((await handler({ toolName, input }, ctx)).block, true);
+      for (const toolName of ["subagent_resume", "subagent_resume_bound", "agent_task_authorize", "agent_plan_authorize", "agent_authorization"]) assert.equal((await handler({ toolName, input }, ctx)).block, true);
     }
     manager.appendMessage({ role: "assistant", content: [{ type: "toolCall", id: "pending", name: "subagent_resume", arguments: input }], timestamp: 1 });
     assert.deepEqual(collectBranchDelegation(manager.getBranch()).pendingStarts.at(-1).roles, ["unknown"]);
@@ -181,16 +186,29 @@ test("resume lease scan tolerates a real disappearance between enumeration and r
   `);
 });
 
-test("resume repeats project confirmation and task safety before resource acquisition", async t => {
+test("resume requires a persistent task authorization and task safety before resource acquisition", async t => {
   await resumeDriver(t, `
+    autoGrant = false;
     const source = await fixture("source", "implementer", "project"); retain("subagent_start", source);
     const original = bytes(source);
     ctx.hasUI = false;
-    await assert.rejects(() => call("subagent_resume"), /interactive confirmation/);
+    await assert.rejects(() => call("subagent_resume"), /No active/);
     ctx.hasUI = true; approve = false;
-    await assert.rejects(() => call("subagent_resume"), /cancelled/);
+    await assert.rejects(() => call("agent_task_authorize", { workId:"denied", scopeRevision:"1", title:"Denied", objective:"Test", constraints:[], verification:["tests"], writeScopes:[{path:repo,type:"directory"}], deploymentTargets:[], workspacePolicy:["project"] }), /denied/);
+    await assert.rejects(() => call("subagent_resume"), /No active/);
     await assert.rejects(() => call("subagent_resume", { ...input, task: "Run git reset --hard to discard changes" }));
     assert.equal(launches, 0); assert.deepEqual(bytes(source), original);
+  `);
+});
+
+test("feasibility worktree resumes without implementation approval", async t => {
+  await resumeDriver(t, `
+    const source = await fixture("source", "feasibility", "worktree"); retain("subagent_start", source);
+    const original = bytes(source);
+    ctx.hasUI = false;
+    await call("subagent_resume");
+    assert.equal(confirmations, 0);
+    assert.equal(launches, 1); assert.deepEqual(bytes(source), original);
   `);
 });
 

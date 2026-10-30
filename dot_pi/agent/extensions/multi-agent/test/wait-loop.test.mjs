@@ -64,7 +64,7 @@ export default function(pi) {
     streamSimple(model,context) {
       calls++;
       fs.writeFileSync(countPath,JSON.stringify({calls,completion:JSON.stringify(context.messages).includes("CHILD-RESULT")}));
-      const content=calls===1?[{type:"toolCall",id:"wait-call",name:"subagent",arguments:{action:"wait",jobId:"loop-job",stallSeconds:0,...(scenario==="explicit"?{waitSeconds:0}:{})}}]:[{type:"text",text:"Parent resumed"}];
+      const content=calls===1?[{type:"toolCall",id:"wait-call",name:"subagent",arguments:{action:"wait",jobId:"loop-job",stallSeconds:0,...(scenario==="explicit"?{waitSeconds:0,stallSeconds:1}:{stallSeconds:0})}}]:[{type:"text",text:"Parent resumed"}];
       if(calls===1 && scenario==="mixed")content.push({type:"toolCall",id:"sibling-call",name:"loop_noop",arguments:{}});
       const message={role:"assistant",content,api:model.api,provider:model.provider,model:model.id,timestamp:calls,stopReason:calls===1?"toolUse":"stop",usage:{input:1,output:1,cacheRead:0,cacheWrite:0,totalTokens:2,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}};
       const stream=createAssistantMessageEventStream();stream.push({type:"start",partial:message});stream.push({type:"done",reason:message.stopReason,message});stream.end();return stream;
@@ -116,43 +116,54 @@ export default function(pi) {
     assert.equal(result.success, true, JSON.stringify(result));
     return result.data;
   }
-  async function prompt(message) {
-    const settled = next(event => event.type === "agent_settled");
+  async function start(message) {
+    const entered = next(event => event.type === "tool_execution_start" && event.toolName === "subagent");
     await command("prompt", { message });
-    await settled;
+    await entered;
   }
-  await command("get_state");
-  return { command, prompt, next, count: () => JSON.parse(fs.readFileSync(countPath, "utf8")), events };
+  function updateJob(state) {
+    const job = JSON.parse(fs.readFileSync(path.join(root, "agent/subagent-sessions/loop-job/job.json"), "utf8"));
+    const live = JSON.parse(fs.readFileSync(path.join(root, "agent/subagent-sessions/loop-job/live.json"), "utf8"));
+    const at = new Date(Date.now()).toISOString();
+    job.state = state; job.updatedAt = at;
+    if (state === "completed") job.endedAt = at;
+    live.state = state; live.lastEventAt = at; live.activity = state === "completed" ? "completed" : "progress";
+    fs.writeFileSync(path.join(root, "agent/subagent-sessions/loop-job/job.json"), JSON.stringify(job));
+    fs.writeFileSync(path.join(root, "agent/subagent-sessions/loop-job/live.json"), JSON.stringify(live));
+  }
+  return { command, start, next, updateJob, count: () => JSON.parse(fs.readFileSync(countPath, "utf8")), events };
 }
 
-test("installed Pi production waits park across progress and reload, then resume once", { timeout: 20000 }, async t => {
+test("installed Pi normal wait stays busy without provider polling and resumes through the original tool", { timeout: 20000 }, async t => {
   const run = await fixture(t, "normal");
-  await run.prompt("Observe the child.");
+  await run.start("Observe the child.");
   assert.equal(run.count().calls, 1);
-  assert.equal((await run.command("get_state")).isStreaming, false);
-  for (let index = 0; index < 3; index++) await run.command("prompt", { message: "/loop-step progress" });
+  assert.equal((await run.command("get_state")).isStreaming, true);
+  for (let index = 0; index < 3; index++) run.updateJob("running");
   assert.equal(run.count().calls, 1);
-  await run.command("prompt", { message: "/loop-reload" });
-  await run.command("prompt", { message: "/loop-step progress" });
-  assert.equal(run.count().calls, 1);
-  const wake = run.next(event => event.type === "agent_settled");
-  await run.command("prompt", { message: "/loop-step complete" });
-  await wake;
+  const settled = run.next(event => event.type === "agent_settled");
+  run.updateJob("completed");
+  await settled;
   assert.deepEqual(run.count(), { calls: 2, completion: true });
-  await run.command("prompt", { message: "/loop-step complete" });
-  assert.equal(run.count().calls, 2);
 });
 
-for (const scenario of ["cancel", "input", "mixed", "explicit"]) {
-  test(`installed Pi ${scenario} leaves no stale event wait`, { timeout: 20000 }, async t => {
-    const run = await fixture(t, scenario);
-    await run.prompt("Observe the child.");
-    if (scenario === "cancel") await run.command("prompt", { message: "/agent-wait cancel" });
-    if (scenario === "input") await run.prompt("Continue with my new instruction.");
-    const expected = scenario === "cancel" ? 1 : 2;
-    assert.equal(run.count().calls, expected);
-    await run.command("prompt", { message: "/loop-reload" });
-    await run.command("prompt", { message: "/loop-step complete" });
-    assert.equal(run.count().calls, expected);
-  });
-}
+test("installed Pi abort reaches a pending normal wait and settles without another provider turn", { timeout: 20000 }, async t => {
+  const run = await fixture(t, "normal");
+  await run.start("Observe the child.");
+  assert.equal((await run.command("get_state")).isStreaming, true);
+  const settled = run.next(event => event.type === "agent_settled" && event.aborted === true);
+  await run.command("abort");
+  await settled;
+  assert.equal(run.count().calls, 1);
+  assert.equal((await run.command("get_state")).isStreaming, false);
+});
+
+test("installed Pi keeps the explicit diagnostic wait floor", { timeout: 20000 }, async t => {
+  const run = await fixture(t, "explicit");
+  await run.start("Observe the child.");
+  assert.equal((await run.command("get_state")).isStreaming, true);
+  assert.equal(run.count().calls, 1);
+  const settled = run.next(event => event.type === "agent_settled" && event.aborted === true);
+  await run.command("abort");
+  await settled;
+});

@@ -1,6 +1,10 @@
 LICENSE
 README.md
 
+# Test output and compile caches are source-local artifacts, not dotfiles.
+.pi-artifacts
+node-compile-cache
+
 # Workflow plans belong to the source repository, not the deployed runtime.
 plans
 .pi/agent/extensions/multi-agent/plans

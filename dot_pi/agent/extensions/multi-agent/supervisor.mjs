@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { readControl, withControl, updateInterrupt } from "./control.mjs";
 import { executionProof, sealExecutionStop, processEvidence, signalManagedExecutions } from "./execution.mjs";
 import { releaseLease } from "./lease.mjs";
+import { planGrantClosureReason } from "./plan-execution.mjs";
 import { ScoutRpcExecution } from "./scout-rpc.mjs";
 import { finishMailbox } from "./mailbox.mjs";
 import {
@@ -24,6 +25,7 @@ const files = {
   ready: path.join(jobDir, "launch.ready"),
   activity: path.join(jobDir, "activity.jsonl"),
   stderr: path.join(jobDir, "stderr.log"),
+  owner: path.join(jobDir, "parent-owner.json"),
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -69,6 +71,24 @@ async function waitForProcStartToken(pid, timeoutMs = 500) {
     token = procStartToken(pid);
   }
   return token;
+}
+
+function readParentOwner() {
+  if (!fs.existsSync(files.owner)) return undefined;
+  const owner = JSON.parse(fs.readFileSync(files.owner, "utf8"));
+  if (owner?.version !== 1 || typeof owner.parentTaskId !== "string" ||
+      !/^[0-9a-f-]{36}$/i.test(owner.parentTaskId) ||
+      !Number.isSafeInteger(owner.parentPid) || owner.parentPid <= 0 ||
+      typeof owner.parentStartToken !== "string" || !owner.parentStartToken ||
+      typeof owner.sessionId !== "string" || !owner.sessionId ||
+      typeof owner.branchId !== "string" || !owner.branchId) {
+    throw new Error("Invalid trusted parent owner record");
+  }
+  return owner;
+}
+
+function parentOwnerAlive(owner) {
+  return procStartToken(owner.parentPid) === owner.parentStartToken;
 }
 
 function truncateText(value, max = 8000) {
@@ -170,6 +190,15 @@ let stderrBytes = (() => {
     return 0;
   }
 })();
+let parentOwner;
+let ownerLossTimer;
+let ownerLossReason;
+let grantTick = 0;
+try {
+  parentOwner = readParentOwner();
+} catch (error) {
+  ownerLossReason = error instanceof Error ? error.message : String(error);
+}
 let writeChain = Promise.resolve();
 
 function enqueue(operation) {
@@ -427,6 +456,7 @@ async function handleEvent(event) {
 async function waitForReady() {
   const deadline = Date.now() + 30_000;
   while (!fs.existsSync(files.ready)) {
+    if (abortRequested) return;
     if (Date.now() >= deadline)
       throw new Error("Supervisor launch was not acknowledged");
     await sleep(25);
@@ -460,7 +490,7 @@ async function applyAbortRequest() {
   live.state = "aborting";
   live.activity = "aborting";
   await writeJob({ state: "aborting", abortRequestedAt: now });
-  await appendActivity("abort_requested", { summary: "SIGTERM requested" });
+  await appendActivity("abort_requested", { summary: ownerLossReason ?? "SIGTERM requested" });
   await flushLive();
   killChildGroup("SIGTERM");
   forceKillTimer = setTimeout(() => {
@@ -468,10 +498,31 @@ async function applyAbortRequest() {
   }, 5000);
 }
 
-function queueAbortRequest() {
+function queueAbortRequest(reason = "explicit abort") {
   if (abortRequested) return;
   abortRequested = true;
+  if (reason !== "explicit abort") ownerLossReason = reason;
   enqueue(applyAbortRequest);
+}
+
+function monitorParentOwner() {
+  if (ownerLossReason) {
+    queueAbortRequest(ownerLossReason);
+    return;
+  }
+  if (parentOwner && !parentOwnerAlive(parentOwner)) {
+    queueAbortRequest("Trusted parent process disappeared or its PID was reused");
+    return;
+  }
+  // Observe cross-process grant closure without relying on the parent's memory.
+  // A completed or revoked plan grant, or unreadable evidence, closes admission
+  // for this execution as well.
+  if (job.planGrant) {
+    grantTick += 1;
+    if (grantTick % 4 !== 0) return;
+    const reason = planGrantClosureReason(job.planGrant);
+    if (reason) queueAbortRequest(`Plan authorization closed: ${reason}`);
+  }
 }
 
 async function terminateChildAfterFailure() {
@@ -489,6 +540,7 @@ async function terminateChildAfterFailure() {
 
 process.on("SIGTERM", queueAbortRequest);
 process.on("SIGINT", queueAbortRequest);
+ownerLossTimer = setInterval(monitorParentOwner, 250);
 process.on("exit", () => {
   if (!job.interruptCapability && child && !childClosed) killChildGroup("SIGKILL");
 });
@@ -511,6 +563,7 @@ async function finalize(exitCode, spawnError) {
     if (rpc) await rpc.finish("RPC execution ended before confirmed processing");
     else if (job.transport === "rpc") await finishMailbox(jobDir, "RPC execution did not start");
     if (forceKillTimer) clearTimeout(forceKillTimer);
+    if (ownerLossTimer) clearInterval(ownerLossTimer);
     await writeChain;
     await flushLive();
     await updateSessionPath();
@@ -543,6 +596,7 @@ async function finalize(exitCode, spawnError) {
       exitCode: outcome.exitCode ?? 1,
       stopReason,
       errorMessage,
+      ...(ownerLossReason ? { ownerLossReason } : {}),
     });
     if (job.interruptCapability) await withControl(jobDir, control => { control.admission = "closed"; });
     const proof = job.interruptCapability ? await sealExecutionStop(job) : executionProof(job);

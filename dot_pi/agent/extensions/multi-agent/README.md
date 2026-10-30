@@ -32,6 +32,145 @@ bound tools do not infer or repair one. Each fresh startup task has an explicit
 `list`, `authorize`, and `stats`. It does not accept startup task fields or
 `action: "start"`. Use `role` to filter a lifecycle `list` request.
 
+## Scope Authorization
+
+Discussing an approach, asking for a plan, or naming a small edit is not
+implementation authorization. Global behavior and execution-permission changes
+need explicit user approval before editing. Strict mode separates two layers:
+
+- **Exploration** is available before any approval: reads, tests, shell and Python
+  experiments, plan edits, and non-implementer subagents. This is an intentional
+  workflow capability, not a filesystem sandbox; scripts can still have side
+  effects, so choose an isolated workspace before running them.
+- **Formal implementation** needs a matching active scope grant: an implementer
+  launch of any kind (fresh, follow-up, resume), or a parent native `write`/`edit`.
+  Chat text, a plan marked approved, goal state, transcript records, and
+  model-supplied booleans never create a grant.
+
+The model chooses the workflow after normal orientation and states the choice in
+one progress sentence. Do not add a separate "light or full plan?" approval step.
+
+- Full plan: keep a local plan file, discuss it, and authorize it once with
+  `agent_plan_authorize({planPath})`.
+- Lightweight task: describe the goal, write scope and verification inline, then
+  authorize once with `agent_task_authorize` using the closed structured brief
+  (`workId`, `scopeRevision`, `title`, `objective`, `constraints`, `verification`,
+  `writeScopes`, `deploymentTargets`, `workspacePolicy`). No Markdown file or
+  extra plan confirmation is required. When restoring the same light work from
+  an approved linked worktree, pass the saved scope's optional `projectRoot`;
+  relative paths stay anchored to that original root and no new decision is
+  needed. The runtime verifies repository identity and the `worktree` policy,
+  rejects unrelated roots, and checks actual paths before mapping them. The
+  workspace policy describes the physical checkout, even when an implementer
+  uses project mode inside an existing worktree.
+
+A full plan contains exactly one authorization scope block and, once the user
+accepts it, a ready marker:
+
+```markdown
+<!-- plan-authorization:ready -->
+<!-- plan-authorization-scope:begin -->
+{
+  "workId": "plan-work",
+  "projectRoot": "/absolute/project/root",
+  "scopeRevision": "1",
+  "title": "Plan name",
+  "objective": "What is implemented",
+  "constraints": ["Keep scope"],
+  "verification": ["node --test"],
+  "writeScopes": [{"path": "/absolute/project/root/src", "type": "directory"}],
+  "deploymentTargets": [],
+  "workspacePolicy": ["project", "worktree"]
+}
+<!-- plan-authorization-scope:end -->
+```
+
+While the ready marker is absent the tool reports that the plan is still a draft
+and shows no approval window. The first accepted scope opens exactly one short
+selection with `Cancel` first and `Approve` second; there is no mandatory editor.
+Identical concurrent requests share one window, and an already active identical
+scope returns its record without prompting.
+
+Approval freezes a scope snapshot and creates a durable private record keyed by
+`workId` and canonical project identity. Metadata such as the workflow kind,
+plan path, title or revision label never changes authority: upgrading a
+lightweight task to a local plan with the same rights reuses the same snapshot
+and decision without another window, and the snapshot keeps its original kind.
+The grant stays active across phases, dialogues, new implementer launches,
+follow-up/resume work, reload, restart, and declared same-repository worktrees.
+Editing progress, tests, goals, or ordinary Git commits does not expire it. Only
+a changed `scopeRevision` or material scope needs a new decision; documentation
+or progress-only edits do not. `deploymentTargets` stay parent-only and never
+widen a child.
+
+A grant may only be used from its approved project. A registered worktree of the
+same repository may map relative paths back to the approved scope when
+`workspacePolicy` allows it and the actual Git common directory matches; an
+unrelated root or worktree is rejected. Status and revocation work by stable
+reference even if the plan file changed or was removed. Corrupt or unverifiable
+records block effects instead of being repaired or auto-approved.
+
+Selection is pinned per session and project, so authorizing another plan in
+another session cannot silently redirect it. A controller lease keeps two live
+parents from hijacking one grant; releasing that lease is not a revocation. A
+retained selection stays addressable by `workId` after another selection, so
+unconfirmed owned work is not forgotten.
+
+### Lifecycle and commands
+
+- `/agent-plan status|complete|revoke [workId]` manages full-plan grants;
+  `/agent-task ...` manages lightweight grants. A command only addresses its own
+  kind, so a wrong-kind command never cancels the other kind's pending window.
+  A user revoke with no existing selection for that kind fences the matching
+  first pending decision, so a late approval cannot publish.
+- `agent_authorization({action, kind, workId})` is the model-only management
+  entry with the same validators. It can only `status`, `complete` or `revoke`
+  an existing grant: it never approves, creates, widens or prompts, and it is
+  excluded from children. Close the whole work with `complete` when the accepted
+  plan/task is finished instead of asking the user to hand-close every finished
+  phase.
+- Ordinary settlement, stopping the current run, session transitions, and
+  reload do not revoke a grant. Stop and revocation are separate.
+- `complete` closes the whole work family only when nothing associated with it
+  is active, pending, or unconfirmed. Unrelated roles, other grant families and
+  other pending launches do not block it. Finishing a subtask never completes
+  the grant.
+- `revoke` atomically closes every approved revision of the family, invalidates
+  pending derived launch tickets, fences its late approval responses (including
+  a pending amendment presented as another workflow kind), and stops only the
+  in-flight jobs tied to that family through the existing control, interrupt and
+  abort/proof paths. Other grants, sessions, and unrelated process ownership are
+  untouched. Unverified stops are reported as unconfirmed, never as success.
+- Supervisors and cross-process monitors re-read the durable record, so closure
+  is observed across processes rather than only in the parent's memory.
+
+### Child enforcement
+
+Every implementer launch carries a runtime-owned grant reference copied from the
+persistent record: immutable snapshot key and decision ID, digest, approved scope
+revision and write scopes, the whole-work family key, project identity, workspace
+type, and the actual source/execution root mapping. Monitors and family
+completion/revocation match either the snapshot or the family, so a job bound to
+an earlier approved revision is still found. The child re-reads and validates
+that record for each native `write`/`edit`, in addition to its existing role,
+writable-root and protected-path rules. Paths outside the approved scope, symlink
+redirects, and parent-only deployment targets are denied. Shell/Python execution
+remains governed by the existing role and workspace contract and is explicitly
+not a file sandbox.
+
+Known orchestration and goal tools route to their own validators in strict mode;
+verified `memory_search` and `exa_search` remain read-only, while `memory_save`
+remains available through the memory extension's own content and safety
+validation without a project file/execute grant. Project writer/reviewer
+conflicts do not block that separate memory store. Unknown tools remain effects.
+Independent security approvals, Git, secret, destructive-operation, and
+external-side-effect rules still apply.
+
+Prefer substantial execution delegation when context size, attention, model fit, or
+speed make it valuable. Keep validated read-only inspection, adjudication, final
+acceptance, and small clearly authorized direct fixes in the parent. In persistent
+TUI/RPC sessions, wait for one meaningful event rather than polling.
+
 ## Cooperative Interruption
 
 Use `subagent_interrupt({"jobId":"owned-job-id"})` for a new-capability job of
@@ -169,38 +308,31 @@ mailbox appears as messaging metadata
 new sends fail closed. Unavailable metadata contains no raw parse errors or
 message bodies and does not repeatedly wake a wait.
 
-`wait` and `wait_many` in persistent TUI and RPC sessions have two contracts. Omit
-`waitSeconds` for an event-driven wait: the successful tool result records a bounded
-branch-local registration and terminates the current tool-only continuation. A small
-background observer updates only UI status and wakes the parent once for a terminal
-state, pending approval, changed message/interruption receipt, or inactivity. It never
-wakes for ordinary elapsed time or progress alone. The wake is a bounded typed custom
-message, not a user or tool result, and its persisted receipt is the delivery evidence.
+`wait` and `wait_many` in persistent TUI and RPC sessions keep the original tool
+call pending when `waitSeconds` is omitted. The parent remains busy while a runtime
+observer updates bounded UI status for running, approval-pending, failed, stalled,
+stopping, and stop-unconfirmed children. No progress update starts a provider call.
+A terminal state, pending approval, changed receipt, or inactivity returns through
+that original tool call, so the parent continues without a user query or a detached
+wake message.
 
-Pass any explicit finite `waitSeconds`, including `0`, to keep the legacy bounded
-blocking observation contract. JSON and print one-shot sessions also retain that
-contract when `waitSeconds` is omitted because they cannot rely on an idle observer.
-`stallSeconds` independently defaults to 600 seconds; `0` disables inactivity.
-Neither observation cancellation nor expiry aborts a child. Do not use short waits to
-narrate progress; the UI status is the progress channel.
+Pass an explicit finite nonnegative `waitSeconds` for a bounded diagnostic
+observation. Explicit values below 300 seconds, including `0` and fractions, are
+raised to a 300-second observation deadline; values at or above 300 are preserved.
+JSON and print one-shot sessions use the same 300-second blocking fallback when
+`waitSeconds` is omitted. `stallSeconds` independently defaults to 600 seconds;
+`0` disables inactivity. A deadline is diagnostic only and never declares the
+parent task complete while it still owns active children.
 
-A later user input or model turn supersedes a parked registration and it is not revived
-on a later idle transition. `/agent-wait status` shows the current observation and
-`/agent-wait cancel` cancels only the observation; it does not signal, interrupt, or
-abort the child, and Escape keeps its normal Pi meaning. Successful retained
-registrations are reconstructed for the active branch after session start, reload, or
-tree navigation, including a fresh fork with valid inherited history. Recovery is
-intentionally conservative: it accepts one successful standalone `subagent`
-wait/wait_many call and its matching result. Mixed batches, failed/aborted results,
-later tool work, and later user/model activity do not rehydrate. Use one `wait_many`
-for two jobs. A selection whose jobs are all terminal returns immediately instead
-of parking. Old async work is invalidated across session and branch changes.
-Repeated unchanged approval, stall, and
-receipt fingerprints are suppressed across re-registration, while changed actionable
-receipt data remains eligible to wake. Once a notification is submitted, it is not
-resent while persistence is uncertain. After five unsuccessful receipt checks, the
-UI reports that uncertainty; observation remains cancellable without a duplicate
-model wake. Process-crash exactly-once delivery is not guaranteed.
+`/agent-wait status` is read-only. `/agent-wait cancel` stops the current parent
+task: it fences pending launches and approvals, closes every owned child stop gate,
+requests cooperative interruption, and escalates through verified abort handling
+when necessary. It never targets jobs merely listed or read from another session.
+Partial files and unconfirmed execution protection are retained. A retained
+unconfirmed stop keeps new child launches closed in that session until a repeated
+`/agent-wait cancel` or an explicit job stop proves execution stopped. Old persisted
+background-wait registrations and wake receipts are historical delivery data only;
+they are not restored and cannot create a new model turn.
 
 A successful wait automatically includes a bounded completed-job output preview once
 per active branch and identifies `action=result jobId=<id> view=full` for retained
@@ -261,9 +393,10 @@ provenance hashing do not merge these eligibility policies.
 
 Follow-up is a fresh assignment. Reviewers remain static/read-only and inspect
 current files; old verdicts and test evidence are background. Implementers need
-fresh approved scope or accepted remediation IDs, task-safety checks and project
-confirmation, and acquire fresh canonical writer/capacity leases without stale
-ownership recovery. Both new completed roles use bounded current workspace
+an active scope grant covering the assignment or accepted remediation, plus
+task-safety checks. Existing active scope can authorize a continuation without
+a new scope decision; new scope requires authorization. They acquire fresh canonical writer/capacity
+leases without stale ownership recovery. Both new completed roles use bounded current workspace
 observations and recheck source, workspace, branch, exact model/thinking, goal
 binding and new lease ownership immediately before dispatch. Dirty/current work
 is preserved; no reset, stash or recreation is performed. Pending follow-ups
@@ -308,7 +441,9 @@ interrupted and confirmed stopped:
 Use `subagent_resume_bound` with those fields plus a fresh current `goalBinding`
 for goal work. Ordinary resume accepts only unbound sources and never reads goal
 state. Bound resume can use ordinary or bound sources; old evidence, acceptance,
-approvals, reviewer conclusions and test results remain historical. Both tools
+per-execution tickets, reviewer conclusions and test results remain historical.
+An active runtime-provided scope grant can still authorize the continuation within
+its approved scope. Both tools
 are launches for ownership, statistics and goal association. Pending resumes
 protect parent effects as an unknown role until their launch result resolves.
 Every child excludes both tools.
@@ -343,8 +478,9 @@ prompt starts new work; historical tool calls are never automatically executed.
 Repeated resume can reuse the original workspace creator record through multiple
 interrupted descendants.
 
-Project writers repeat task-safety and interactive project confirmation, then
-reacquire canonical writer and capacity leases. Feasibility reacquires its
+Project writers repeat task-safety checks and use an active scope grant covering
+the continuation; new scope requires a new authorization. They then reacquire
+canonical writer and capacity leases. Feasibility reacquires its
 exclusive lease; scratch/worktree reuse also holds the registered workspace's
 lifecycle lease, and worktrees acquire canonical writer protection. Existing
 scratch/worktree directories and relative cwd must match registry, frozen launch
@@ -647,11 +783,14 @@ counter. A plan checklist does not silently accept a runtime requirement.
 ## Strict Workflow Boundaries
 
 In strict mode, parent reads, searches, and bounded static inspection remain
-available during delegation through the independent security gate. Active
-implementers and reviewers exclude parent project writes and executable checks
+available during delegation through the independent security gate. Without a valid
+frozen task authorization, parent file effects and executable checks are denied even
+when no child is active. Known orchestration and goal tools route to their own
+validators; unknown tools fail closed. Active implementers and reviewers also exclude
+parent project writes and executable checks
 to protect the shared workspace. Tests may write artifacts, so they are not
-read-only inspection. Active scouts do not exclude independent parent work.
-Active feasibility work permits independent writes only when it is research-only
+read-only inspection. Active scouts do not exclude independent parent work once task
+authorization exists. Active feasibility work permits independent writes only when it is research-only
 or its scratch/worktree root is known to be disjoint; overlapping roots or
 unproven isolation retain the conflict. Pending non-scout starts, including
 feasibility and unknown roles, exclude effects until their start results resolve.
@@ -685,30 +824,49 @@ or failures.
 
 ## Observation Waits
 
-`wait` and `wait_many` use event-driven observation in persistent TUI and RPC
-sessions when `waitSeconds` is omitted. The successful tool result terminates the
-current tool-only continuation and records a branch-local registration; completion,
-failure, approval, changed message/interruption receipt, and inactivity can wake one
-later turn. Progress and ordinary deadline boundaries do not wake the model. Explicit
-finite `waitSeconds`, including `0`, retain the legacy blocking contract, as do JSON
-and print one-shot sessions. `stallSeconds` independently defaults to 600 seconds and
-`0` disables inactivity.
+In persistent TUI and RPC sessions, omitting `waitSeconds` keeps the original
+`wait` or `wait_many` tool call pending. The main task remains busy and the runtime
+updates status without polling the provider. Completion, failure, approval, receipt
+change, or inactivity resolves that same call. A model that answers early while it
+still owns children is held inside the same active run: the boundary `turn_end`
+hook keeps the run open and republishes live parent-task status until an
+actionable child result, launch outcome, or stop proof arrives.
 
-The observer shows non-context UI status. Its typed bounded custom wake receipt is the
-durable delivery record, so a completed preview remains deduplicated across reload and
-branches. User input, a later model turn, explicit `/agent-wait cancel`, cancellation,
-or lifecycle replacement disarms the observation without affecting the child. Use
-`/agent-wait status` to inspect it. Reload, tree navigation, and fresh forks reconstruct
-eligible current-branch registrations only; sibling-only state is not imported.
-Unchanged approval, stall, and receipt fingerprints are suppressed across a renewed
-wait, but new actionable receipt data is preserved. Escape is not repurposed.
+Because that hold runs before the run settles, `ctx.signal` stays live: an Escape
+or RPC abort during the held wait cancels it, cascades verified stop to every owned
+child, and clears the live keys with stop proof or an unconfirmed warning. No core
+change is required for this cancellation. `agent_before_settle` remains registered
+only to drain owned children when the run ends with a fatal error; it is not the
+normal early-answer guard.
+
+Explicit finite waits retain the 300-second minimum diagnostic window. A diagnostic
+deadline does not finish an active parent task. `/agent-wait status` reads current
+parent-task state. `/agent-wait cancel` is an explicit parent-task stop and cascades
+to every job owned by that task, including a committed launch not selected by
+`wait_many`; it reports unconfirmed process groups instead of claiming success.
+Old detached observer registrations are historical only and are never restored.
 
 ## Verification
+
+Run the scope authorization checks without live provider calls:
+
+```nu
+node --check dot_pi/agent/extensions/multi-agent/plan-authorization.mjs
+node --check dot_pi/agent/extensions/multi-agent/plan-execution.mjs
+node --check dot_pi/agent/extensions/multi-agent/parent-guard.mjs
+with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/plan-authorization.test.mjs dot_pi/agent/extensions/multi-agent/test/plan-authorization-integration.test.mjs dot_pi/agent/extensions/multi-agent/test/plan-authorization-recovery.test.mjs dot_pi/agent/extensions/multi-agent/test/plan-execution.test.mjs dot_pi/agent/extensions/multi-agent/test/plan-revocation.test.mjs dot_pi/agent/extensions/multi-agent/test/task-authorization.test.mjs dot_pi/agent/extensions/multi-agent/test/task-authorization-integration.test.mjs dot_pi/agent/extensions/multi-agent/test/parent-guard.test.mjs }
+```
+
+Parent verification that runs Git commands must first obtain explicit execute
+authorization for that verification task. `git status`, `git diff`, and
+`git diff --check` are intentionally not classified as read-only because Git
+configuration, fsmonitor and external conversion can execute programs. Non-Git
+bounded checks such as `sha256sum`, `cmp`, and `node --check` remain read-only.
 
 Run the focused observation checks without live provider calls:
 
 ```nu
-with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/delivery-receipts.test.mjs dot_pi/agent/extensions/multi-agent/test/presentation.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-policy.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-observer.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-lifecycle.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-loop.test.mjs dot_pi/agent/extensions/multi-agent/test/runtime.test.mjs dot_pi/agent/extensions/multi-agent/test/goal-integration.test.mjs }
+with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/delivery-receipts.test.mjs dot_pi/agent/extensions/multi-agent/test/presentation.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-policy.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-observer.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-lifecycle.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-loop.test.mjs dot_pi/agent/extensions/multi-agent/test/parent-task.test.mjs dot_pi/agent/extensions/multi-agent/test/parent-task-integration.test.mjs dot_pi/agent/extensions/multi-agent/test/runtime.test.mjs dot_pi/agent/extensions/multi-agent/test/goal-integration.test.mjs }
 ```
 
 Other source-path checks:

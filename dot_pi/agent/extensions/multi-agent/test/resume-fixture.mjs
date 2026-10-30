@@ -79,6 +79,11 @@ function assistant(stopReason = "aborted", content = [{ type: "text", text: "OLD
 }
 const config = role => ({ name: role, description: "fixture", systemPrompt: "Follow the current assignment safely.", filePath: "fixture" });
 async function fixture(id, role = "scout", mode = "research", borrowed) {
+  if (role === "implementer" && autoGrant) await call("agent_task_authorize", {
+    workId: "fixture-work", scopeRevision: "1", title: "Fixture work", objective: "Scoped implementation",
+    constraints: [], verification: ["fixture verification"], writeScopes: [{ path: repo, type: "directory" }],
+    deploymentTargets: [], workspacePolicy: ["project"],
+  });
   const jobDir = path.join(agent, "subagent-sessions", id);
   const sessionDir = path.join(jobDir, "sessions");
   const workspace = borrowed ?? await prepareWorkspace(mode, path.join(repo, "subdir"), "OLD TASK", undefined, id);
@@ -135,9 +140,13 @@ function bytes(source) {
 const manager = SessionManager.inMemory(repo);
 const tools = new Map();
 const handlers = new Map();
-let launches = 0, launchHook, afterStartHook, savedOptions, realStart = false, confirmations = 0, approve = true;
+let launches = 0, launchHook, afterStartHook, savedOptions, realStart = false, confirmations = 0, approve = true, autoGrant = true;
 const ctx = { cwd: repo, hasUI: true, sessionManager: manager,
-  ui: { async confirm() { confirmations++; return approve; } },
+  ui: {
+    async confirm() { confirmations++; return approve; },
+    async editor(_title, prefill) { return prefill; },
+    async select(_title, options) { confirmations++; return approve ? options[1] : options[0]; },
+  },
   modelRegistry: { find(provider, id) { return { provider, id, reasoning: false }; } } };
 function retain(name, source, isError = false) {
   manager.appendMessage({ role: "toolResult", toolCallId: "call-" + source.job.id, toolName: name, content: [], isError, timestamp: 1, details: { action: "start", jobs: [source] } });
@@ -150,16 +159,21 @@ createMultiAgent({ on(name, fn) { handlers.set(name, fn); }, registerTool(tool) 
   findAgent: config,
   async startJob(options) {
     savedOptions = options;
+    let beforePromise;
+    const beforeOnce = () => (beforePromise ??= options.beforeDispatch());
+    const hookedOptions = { ...options, beforeDispatch: beforeOnce };
     if (realStart) {
-      const before = options.beforeDispatch;
-      const snapshot = await startJob({ ...options, beforeDispatch: async () => { if (launchHook) await launchHook(options); await before(); } });
+      const snapshot = await startJob({ ...options, beforeDispatch: async () => {
+        if (launchHook) await launchHook(hookedOptions);
+        await beforeOnce();
+      } });
       if (afterStartHook) await afterStartHook(snapshot, options);
       return snapshot;
     }
     try {
-      const handled = launchHook ? await launchHook(options) : undefined;
+      const handled = launchHook ? await launchHook(hookedOptions) : undefined;
       if (handled?.job) { launches++; return handled; }
-      await options.beforeDispatch();
+      await beforeOnce();
       launches++;
       const next = await fixture(options.id, options.task.agent, options.task.workspace, { ...options.workspace, lease: undefined });
       next.job.task = options.task.task; next.job.summary = options.task.summary; next.job.goalBinding = options.task.goalBinding;

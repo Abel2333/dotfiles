@@ -74,7 +74,9 @@ for (const bound of [false, true]) for (const race of kind === "followup" ? ["ca
     const assertBlocked = async () => {
       for (const event of [{ toolName: "write", input: { path: path.join(repo, "new.txt"), content: "x" } },
         { toolName: "bash", input: { command: "node build.mjs" } }]) {
-        assert.equal((await evaluateParentToolCall(event, { branch: manager.getBranch(), cwd: repo, env: {}, resolveJob: getJobResult }))?.block, ${role === "scout" ? 'undefined' : 'true'});
+        const blocked = await evaluateParentToolCall(event, { branch: manager.getBranch(), cwd: repo, env: {}, resolveJob: getJobResult });
+        if (${role === "scout"} && event.toolName === "bash") assert.equal(blocked, undefined);
+        else assert.equal(blocked?.block, true);
       }
     };
     const running = session.prompt("Resume the approved task");

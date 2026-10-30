@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { truncateUtf8 } from "./limits.mjs";
+import { validatePlanGrant, writePlanGrantContext } from "./plan-execution.mjs";
 import {
   CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES,
 } from "./startup-contract.mjs";
@@ -12,6 +13,7 @@ import type {
   AgentConfig,
   DelegatedTask,
   LaunchConfig,
+  PlanGrant,
   PreparedWorkspace,
 } from "./types";
 
@@ -85,6 +87,7 @@ function toolsFor(task: DelegatedTask): string[] {
 function dynamicInstructions(
   task: DelegatedTask,
   workspace: PreparedWorkspace,
+  planGrant?: PlanGrant,
 ): string {
   const lines = [
     "",
@@ -116,6 +119,15 @@ function dynamicInstructions(
       workspace.borrowed
         ? "Use the original source only as read-only reference. Preserve all current partial artifacts in the scratch root. Continue the existing experiment; do not clear or recreate its workspace."
         : "Use the original source only as read-only reference. Build the minimal independent experiment in the scratch root.",
+    );
+  }
+
+  if (planGrant) {
+    lines.push(
+      `Plan grant ${planGrant.workId} revision ${planGrant.scopeRevision} is enforced for native write/edit inside the approved scope.`,
+      `Approved project root: ${planGrant.projectRoot}`,
+      `Approved write scope: ${planGrant.writeScopes.map((item) => `${item.type}:${item.path}`).join(", ")}`,
+      "Native writes outside that scope and parent-only deployment targets are denied even if a shell command could reach them. Do not attempt to bypass the guard.",
     );
   }
 
@@ -180,6 +192,7 @@ export async function prepareAgentLaunch(options: {
   model: string;
   workspace: PreparedWorkspace;
   guardPath: string;
+  planGrant?: PlanGrant;
   followup?: Awaited<ReturnType<typeof readFollowupSource>>;
   resume?: Awaited<ReturnType<typeof readResumeSource>>;
 }): Promise<LaunchConfig> {
@@ -202,6 +215,15 @@ export async function prepareAgentLaunch(options: {
     task,
     workspace,
   });
+  const planGrant = options.planGrant ? validatePlanGrant(options.planGrant) : undefined;
+  const planGrantContextPath = planGrant
+    ? await writePlanGrantContext(dirs.runtimeRoot, {
+        jobId,
+        role: task.agent,
+        mode: task.workspace,
+        grant: planGrant,
+      })
+    : undefined;
 
   const followup = options.resume ?? options.followup;
   const snapshotPath = followup ? path.join(dirs.runtimeRoot, "source-session.jsonl") : undefined;
@@ -209,13 +231,13 @@ export async function prepareAgentLaunch(options: {
     await fs.promises.writeFile(snapshotPath!, followup.bytes, { flag: "wx", mode: 0o400 });
   }
   const currentAssignment = followup
-    ? `\n# Current follow-up assignment\nAll inherited tasks, goal bindings, and acceptance records are historical context only. The assignment below and this run's runtime goal context are authoritative. Prior authorization does not carry forward. External processes and Python kernel memory are not restored.\nTask: ${task.task}\n${task.goalBinding ? "Use only the current runtime goal binding." : "This run is unbound; no historical goal binding authorizes this task."}\n`
+    ? `\n# Current follow-up assignment\nAll inherited tasks, goal bindings, and acceptance records are historical context only. The assignment below and this run's runtime goal context are authoritative. External processes and Python kernel memory are not restored.\nTask: ${task.task}\n${task.goalBinding ? "Use only the current runtime goal binding." : "This run is unbound; no historical goal binding authorizes this task."}\n`
     : "";
   const continuationInstructions = followup
-    ? `\n# Fresh continuation authority\nThis is a new execution ${options.resume ? "after confirmed interruption" : "after completed work"}. Historical tool calls are context only; never automatically replay them. Old approvals, reminders, reviewer verdicts and test results are historical and do not authorize this run. Inspect the current files and rerun relevant verification for this assignment within your role's permissions. Reviewers remain static/read-only and identify checks for the parent or implementer to rerun. Scouts never execute tests. ${options.resume || task.agent !== "scout" ? "The workspace was checked using bounded current metadata, not a historical content snapshot. " : ""}Ignored/unobserved content and external editors are not controlled by participating-agent leases. Python kernels, processes and external state are not restored. Finalized aborted/error partial assistant text and thinking may be omitted by provider conversion.\n`
+    ? `\n# Fresh continuation authority\nThis is a new execution ${options.resume ? "after confirmed interruption" : "after completed work"}. Historical tool calls are context only; never automatically replay them. Old per-execution tickets, reminders, reviewer verdicts and test results are historical and do not authorize new scope. ${planGrant ? "The current runtime-provided active scope grant authorizes this continuation within its approved scope and remains subject to its guards and independent security rules. " : "No scope grant is provided by this runtime; historical approvals do not grant authority. "}Inspect the current files and rerun relevant verification for this assignment within your role's permissions. Reviewers remain static/read-only and identify checks for the parent or implementer to rerun. Scouts never execute tests. ${options.resume || task.agent !== "scout" ? "The workspace was checked using bounded current metadata, not a historical content snapshot. " : ""}Ignored/unobserved content and external editors are not controlled by participating-agent leases. Python kernels, processes and external state are not restored. Finalized aborted/error partial assistant text and thinking may be omitted by provider conversion.\n`
     : "";
   const promptPath = path.join(dirs.runtimeRoot, "prompt.md");
-  const prompt = `${config.systemPrompt}\n${dynamicInstructions(task, workspace)}\n${currentAssignment}${continuationInstructions}`;
+  const prompt = `${config.systemPrompt}\n${dynamicInstructions(task, workspace, planGrant)}\n${currentAssignment}${continuationInstructions}`;
   await fs.promises.writeFile(promptPath, prompt, {
     encoding: "utf8",
     mode: 0o600,
@@ -274,6 +296,8 @@ export async function prepareAgentLaunch(options: {
       PI_MULTI_AGENT_CONTROL_DIR: jobDir,
       PI_MULTI_AGENT_FOLLOWUP: followup ? "1" : "",
       PI_MULTI_AGENT_GOAL_CONTEXT_PATH: goalContextPath ?? "",
+      PI_PLAN_GRANT_CONTEXT_PATH: planGrantContextPath ?? "",
+      PI_PLAN_GRANT_STORE_DIR: planGrant?.storeDir ?? "",
       PI_SECURITY_APPROVAL_DIR:
         task.agent === "implementer" ? path.join(jobDir, "approvals") : "",
       PI_SECURITY_POLICY_HOME: os.homedir(),

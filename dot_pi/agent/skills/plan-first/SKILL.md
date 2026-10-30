@@ -72,10 +72,51 @@ edits, tests, accepted remediation, and known managed deployment; do not ask aga
 per file or action. Follow the authoritative AGENTS.md safety and dependency rules.
 An audit-only request does not authorize implementation.
 
-When authorization is missing, mark the plan `Draft`, present it, and wait for
-approval before implementation. Otherwise record the existing approval and follow
-the approved scope. If reality materially diverges, clarify and obtain updated
-approval before expanding the design.
+A proposal, a request for a plan, or "how would you change this?" is discussion,
+not implementation permission. Mark an unapproved plan `Draft`, present it, and
+wait for approval before editing. If reality materially diverges, clarify and
+obtain updated approval before expanding the design.
+
+When the loaded multi-agent extension is in strict mode, exploration is
+available before approval: reads, tests, shell/Python experiments, plan edits,
+and scout/reviewer/feasibility subagents. Formal implementation needs a matching
+active scope grant: implementer launches of any kind (fresh, follow-up, resume)
+and parent native `write`/`edit`. Create it with one trusted decision through
+`agent_plan_authorize` for a ready local plan or `agent_task_authorize` for a
+structured lightweight brief. A full plan keeps one `<!--
+plan-authorization-scope:begin/end -->` JSON block and an
+`<!-- plan-authorization:ready -->` marker; the lightweight brief carries
+`workId`, `scopeRevision`, title, objective, constraints, verification, write
+scopes, deployment targets, and workspace policy. The first accepted scope opens
+one short selection (`Cancel` first), never a mandatory editor.
+
+Approval freezes a scope snapshot keyed by `workId` and project identity and is
+reused across phases, dialogues, repeated implementer launches,
+follow-up/resume, reload/restart, and declared same-repository worktrees. Workflow
+metadata is presentation only: a metadata-only light-to-plan upgrade reuses the
+same decision, and the snapshot keeps its original kind. Progress, tests, goal
+revisions, ordinary commits, and model routing do not expire it; only a material
+scope change or `scopeRevision` bump needs a new decision. Each execution still
+revalidates its actual workspace, model, leases, root and checkout. Child native
+writes are checked against the propagated approved scope plus existing role/root
+rules; deployment targets stay parent-only. Shell and Python execution is
+explicitly not a file sandbox.
+
+Stop and revocation are separate: settlement, stopping the current run, and
+session transitions keep the grant. `complete` closes the whole plan/task family
+only when no associated execution is active, pending, or unconfirmed; a finished
+subtask never completes it and unrelated work does not block it. `revoke` closes
+admission for every approved revision, fences late UI responses (including a
+pending amendment), and stops only that family's jobs through the existing
+control/interrupt/abort proof path, reporting unverified stops as unconfirmed.
+Call the model-only `agent_authorization({action, kind, workId})` tool to close
+the whole work at acceptance; it can only status/complete/revoke and never
+approves, widens or prompts. Chat text, plan status, goal state, transcript
+records, and model-supplied booleans are not approval.
+Git verification commands need explicit execute authorization; verified
+`memory_search` and `exa_search` remain read-only while `memory_save` remains a
+native durable write through its own content and safety validators. This does not
+authorize other file or execution effects.
 
 ## 4. Goal Continuity When Available
 

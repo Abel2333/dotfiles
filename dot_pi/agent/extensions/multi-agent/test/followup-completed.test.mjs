@@ -6,6 +6,7 @@ for (const [role, mode] of [["reviewer", "research"], ["implementer", "project"]
     await resumeDriver(t, `
       const source = complete(await fixture("source", ${JSON.stringify(role)}, ${JSON.stringify(mode)}));
       retain("subagent_start", source);
+      const launchGrants = [];
       fs.writeFileSync(path.join(repo, "subdir", "tracked.txt"), "current dirty work");
       const original = bytes(source);
       launchHook = async options => {
@@ -17,6 +18,15 @@ for (const [role, mode] of [["reviewer", "research"], ["implementer", "project"]
           assert.equal(options.implementerLeases.length, 2);
           for (const lease of options.implementerLeases) assert.equal(lease.jobId, options.id);
           await assert.rejects(() => acquireImplementerLeases(repo, "contender", undefined, 0, true), /held/);
+          assert(options.planGrant, "continuation carries the selected grant");
+          assert.equal(options.planGrant.workId, "fixture-work");
+          assert.equal(options.planGrant.kind, "light");
+          assert.equal(options.planGrant.projectRoot, repo);
+          assert.deepEqual(options.planGrant.writeScopes.map(item => item.path), [repo]);
+          assert.equal(Object.hasOwn(options.planGrant, "deploymentTargets"), false);
+          assert.deepEqual(options.planGrant.workspacePolicy, ["project"]);
+          if (launchGrants.length) assert.equal(options.planGrant.key, launchGrants[0].key);
+          launchGrants.push(options.planGrant);
         } else {
           assert.equal(options.implementerLeases, undefined); assert.equal(options.workspace.writableRoot, undefined);
         }
@@ -35,7 +45,7 @@ for (const [role, mode] of [["reviewer", "research"], ["implementer", "project"]
       assert.deepEqual(goalAfter.evidence, goalBefore.evidence); assert.deepEqual(goalAfter.dispositions, goalBefore.dispositions);
       assert.deepEqual(goalAfter.requirements[0].acceptedEvidenceIds, goalBefore.requirements[0].acceptedEvidenceIds);
       assert.deepEqual(bytes(source), original); assert.deepEqual(bytes(first), firstBytes);
-      assert.equal(confirmations, ${role === "implementer" ? 2 : 0});
+      assert.equal(confirmations, ${role === "implementer" ? 1 : 0});
       const getBranch = manager.getBranch.bind(manager);
       manager.getBranch = () => [...getBranch(), { type: "custom", id: "poison", customType: "multi-agent-goal", get data() { throw new Error("ordinary follow-up read goal state"); } }];
       await call("subagent_followup");
@@ -118,12 +128,19 @@ for (const [role, mode] of [["reviewer", "research"], ["implementer", "project"]
   });
 }
 
-test("completed writer repeats task authorization and rejects current workspace/model/lease/branch changes before dispatch", async t => {
+test("completed writer reuses one persistent grant while rejecting current workspace/model/lease/branch changes before dispatch", async t => {
   await resumeDriver(t, `
     const source = complete(await fixture("source", "implementer", "project")); retain("subagent_start", source);
     const original = bytes(source);
-    ctx.hasUI = false; await assert.rejects(() => call("subagent_followup"), /interactive confirmation/);
-    ctx.hasUI = true; approve = false; await assert.rejects(() => call("subagent_followup"), /cancelled/); approve = true;
+    const decisions = confirmations;
+    // The selected plan/task grant is reused without a second decision and
+    // without an interactive UI, while per-execution checks still validate the
+    // actual workspace, model, leases, and branch before dispatch.
+    ctx.hasUI = false;
+    await call("subagent_followup");
+    assert.equal(launches, 1);
+    assert.equal(confirmations, decisions);
+    ctx.hasUI = true;
     await assert.rejects(() => call("subagent_followup", { ...input, task: "Run git reset --hard to discard changes" }));
     const tracked = path.join(repo, "subdir", "tracked.txt");
     launchHook = async () => fs.writeFileSync(tracked, "changed at dispatch");
@@ -144,7 +161,7 @@ test("completed writer repeats task authorization and rejects current workspace/
     launchHook = async () => manager.resetLeaf();
     await assert.rejects(() => call("subagent_followup"), /branch/);
     const leases = await acquireImplementerLeases(repo, "contender", undefined, 0, true); await releaseUnstartedLeases(leases);
-    assert.equal(launches, 0); assert.deepEqual(bytes(source), original);
+    assert.equal(launches, 1); assert.equal(confirmations, decisions); assert.deepEqual(bytes(source), original);
   `);
 });
 

@@ -18,3 +18,4 @@ codex = "latest"      # OpenAI Codex CLI
 pandoc = "latest"
 python = "3.14.7"
 uv = "latest"
+fzf = "latest"

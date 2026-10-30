@@ -129,7 +129,7 @@ export default function() {}`,
     }
     assert.equal(
       launch.excluded,
-      "subagent,agent_goal,agent_goal_set,agent_goal_revise,agent_goal_record,agent_goal_reaccept,agent_goal_complete,agent_goal_abandon,subagent_start,subagent_start_many,subagent_start_bound,subagent_start_many_bound,subagent_followup,subagent_followup_bound,subagent_resume,subagent_resume_bound,subagent_send,subagent_interrupt",
+      "subagent,agent_goal,agent_goal_set,agent_goal_revise,agent_goal_record,agent_goal_reaccept,agent_goal_complete,agent_goal_abandon,subagent_start,subagent_start_many,subagent_start_bound,subagent_start_many_bound,subagent_followup,subagent_followup_bound,subagent_resume,subagent_resume_bound,subagent_send,subagent_interrupt,agent_task_authorize,agent_plan_authorize,agent_authorization",
     );
   }
   assert.equal(roleTools.scout.tools.includes("bash"), false);

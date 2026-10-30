@@ -1,0 +1,3 @@
+# Machine-local test output and Node.js compile artifacts.
+/.pi-artifacts/
+/node-compile-cache/

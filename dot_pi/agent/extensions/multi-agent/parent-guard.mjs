@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+  CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES,
   LEGACY_START_TOOL_NAME,
   isStartupToolName,
   startupToolVariant,
@@ -8,17 +9,23 @@ import {
 
 const LIFECYCLE_TOOL_NAME = LEGACY_START_TOOL_NAME;
 
-export const PARENT_GUARDED_TOOL_NAMES = new Set([
-  "read",
-  "grep",
-  "find",
-  "ls",
-  "bash",
-  "powershell",
-  "python",
-  "edit",
-  "write",
+// These tools mutate runtime or goal records through their own validators, not
+// through arbitrary file or shell effects. They stay reachable in strict mode;
+// startup still asks the trusted task UI before any write-capable dispatch.
+const ORCHESTRATION_TOOL_NAMES = new Set([
+  ...CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES,
+  "subagent_metrics",
+  "agent_task_authorize",
+  "agent_plan_authorize",
 ]);
+
+// Search tools remain read-only. Memory writes have a separate native-tool
+// route below, so permitting them does not grant arbitrary file or execution effects.
+const READ_ONLY_TOOL_NAMES = new Set(["memory_search", "exa_search"]);
+
+// The memory extension validates content and owns its durable store, independent
+// of project workspace writers. Independent security handlers still run.
+const MEMORY_WRITE_TOOL_NAMES = new Set(["memory_save"]);
 
 /** Successful exploration results before a single advisory in one user turn. */
 export const EXPLORATION_BUDGET_LIMIT = 4;
@@ -63,25 +70,6 @@ const READ_ONLY_COMMANDS = new Set([
   "realpath",
   "readlink",
 ]);
-const READ_ONLY_GIT_COMMANDS = new Set([
-  "status",
-  "diff",
-  "log",
-  "show",
-  "rev-parse",
-  "ls-files",
-  "grep",
-  "cat-file",
-  "name-rev",
-  "describe",
-]);
-const GIT_SIDE_EFFECT_FLAGS = new Set([
-  "-c",
-  "--config-env",
-  "--ext-diff",
-  "--textconv",
-  "--output",
-]);
 const FIND_EXEC_FLAGS = new Set([
   "-delete",
   "-exec",
@@ -121,29 +109,6 @@ function shellWords(segment) {
   );
 }
 
-function findGitSubcommandIndex(words) {
-  let index = 1;
-  while (index < words.length) {
-    const word = words[index];
-    if (
-      word === "-C" ||
-      word === "-c" ||
-      word === "--git-dir" ||
-      word === "--work-tree" ||
-      word === "--config-env"
-    ) {
-      index += 2;
-      continue;
-    }
-    if (word.startsWith("-")) {
-      index += 1;
-      continue;
-    }
-    return index;
-  }
-  return undefined;
-}
-
 function beforeOptionTerminator(words) {
   const end = words.indexOf("--");
   return end < 0 ? words : words.slice(0, end);
@@ -152,17 +117,6 @@ function beforeOptionTerminator(words) {
 function matchesLongOption(word, flag) {
   const option = word.split("=")[0];
   return option.startsWith("--") && option.length > 2 && flag.startsWith(option);
-}
-
-function hasGitSideEffectFlag(words) {
-  return words.some(
-    (word) =>
-      GIT_SIDE_EFFECT_FLAGS.has(word) ||
-      word.startsWith("--config-env=") ||
-      word.startsWith("--output=") ||
-      matchesLongOption(word, "--output") ||
-      (word.startsWith("-c") && word.length > 2 && !word.startsWith("--")),
-  );
 }
 
 function hasFindExecFlag(words) {
@@ -493,16 +447,7 @@ export function isReadOnlyBash(command) {
     if (!READ_ONLY_COMMANDS.has(executable)) return false;
     // The bounded parser does not interpret shell quote concatenation.
     if (words.some((word) => /["']/.test(word))) return false;
-    if (executable === "git") {
-      const subcommandIndex = findGitSubcommandIndex(words);
-      const subcommand = words[subcommandIndex];
-      if (!subcommand || !READ_ONLY_GIT_COMMANDS.has(subcommand)) return false;
-      const args = words.slice(subcommandIndex + 1);
-      if (hasGitSideEffectFlag(words.slice(1, subcommandIndex)) ||
-          hasGitSideEffectFlag(beforeOptionTerminator(args))) return false;
-      if (subcommand === "grep" && args.some((word) =>
-        /^-[^-]*O/.test(word) || matchesLongOption(word, "--open-files-in-pager"))) return false;
-    }
+    if (executable === "git") return false;
     if (executable === "file" && words.slice(1).some((word) =>
       /^-[^-]*C/.test(word) || matchesLongOption(word, "--compile"))) return false;
     if (executable === "find" && hasFindExecFlag(words)) return false;
@@ -552,21 +497,6 @@ function isNodeCheckInvocation(args) {
   return args.length === 2 && args[0] === "--check" && isBoundedWorkspacePath(args[1]);
 }
 
-function isGitDiffCheckInvocation(words) {
-  if (words[0] !== "git") return false;
-  const args = words.slice(1);
-  if (args[0] !== "diff" || args[1] !== "--check") return false;
-  if (args.length === 2) return true;
-  return (
-    args[2] === "--" &&
-    hasBoundedWorkspacePaths(
-      args.slice(3),
-      1,
-      MAX_FINAL_VERIFICATION_PATHS,
-    )
-  );
-}
-
 function isFinalVerificationInvocation(words) {
   if (words.length === 0) return false;
   const executable = words[0];
@@ -581,7 +511,7 @@ function isFinalVerificationInvocation(words) {
   if (executable === "node" || executable === "bun") {
     return isNodeCheckInvocation(args);
   }
-  return isGitDiffCheckInvocation(words);
+  return false;
 }
 
 /**
@@ -658,21 +588,31 @@ function explorationTargetsWorkflowMetadata(toolName, input, cwd) {
 }
 
 /**
- * Evaluate parent calls against active shared workspace conflicts.
+ * Evaluate parent calls against task consent and shared workspace conflicts.
  *
- * Options provide branch entries, cwd, mode, environment and an optional live
- * job resolver. Return a block reason or undefined; never mutate jobs or leases.
- * Direct mode and children bypass this orchestration guard, not security checks.
+ * Options provide branch, cwd, mode, environment, an optional live job resolver,
+ * and a trusted authorizeParent(event, cwd) callback. Missing or
+ * non-true authorization denies project effects. Known orchestration and native
+ * memory-write tools route to their own validators. Return a block reason or undefined; never mutate jobs
+ * or leases. Direct mode and children bypass this guard, not independent
+ * security checks. Unknown tools are effects unless the trusted runtime
+ * explicitly admits them.
  */
 export async function evaluateParentToolCall(event, options = {}) {
   const {
-    branch = [], cwd = process.cwd(), mode = "strict", env = process.env, resolveJob,
+    branch = [], cwd = process.cwd(), mode = "strict", env = process.env, resolveJob, authorizeParent,
   } = options;
   if (mode === "direct" || isChildMultiAgentProcess(env)) return undefined;
   const toolName = event?.toolName;
   const input = asObject(event?.input);
-  if (!PARENT_GUARDED_TOOL_NAMES.has(toolName)) return undefined;
-  if (EXPLORATION_TOOL_NAMES.has(toolName)) return undefined;
+  if (MEMORY_WRITE_TOOL_NAMES.has(toolName)) return undefined;
+  if (ORCHESTRATION_TOOL_NAMES.has(toolName)) return undefined;
+  if (READ_ONLY_TOOL_NAMES.has(toolName)) return undefined;
+  if (EXPLORATION_TOOL_NAMES.has(toolName) && input &&
+      (input.path === undefined || (typeof input.path === "string" && input.path.length > 0)) &&
+      (toolName !== "read" || typeof input.path === "string") &&
+      (toolName !== "grep" || typeof input.pattern === "string") &&
+      (toolName !== "find" || typeof input.pattern === "string")) return undefined;
   if ((toolName === "edit" || toolName === "write") &&
       isParentWorkflowMetadataPath(cwd, input?.path)) return undefined;
   if (toolName === "bash" &&
@@ -688,7 +628,13 @@ export async function evaluateParentToolCall(event, options = {}) {
   if (conflicts.activeJobs.length || conflicts.pendingStarts.length) {
     return { block: true, reason: activeJobBlockReason(conflicts), state: conflicts };
   }
-  return undefined;
+  if (["bash", "python", "powershell"].includes(toolName)) return undefined;
+  try {
+    if (["edit", "write"].includes(toolName) && typeof authorizeParent === "function" && await authorizeParent(event, cwd) === true) return undefined;
+  } catch {
+    // Authorization errors cannot grant effects.
+  }
+  return { block: true, reason: "Parent effect requires explicit task authorization." };
 }
 
 /**

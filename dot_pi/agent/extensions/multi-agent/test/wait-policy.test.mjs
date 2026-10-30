@@ -67,12 +67,12 @@ test("unavailable messaging metadata establishes a stable wait baseline without 
   }
 });
 
-test("phase1 waits default to 300 seconds with independent inactivity and explicit values", () => {
+test("phase1 waits default to 300 seconds and raise sub-minimum windows to that floor", () => {
   for (const role of ["scout", "reviewer", "feasibility", "implementer"]) {
     assert.equal(resolveWaitSeconds([role]), 300);
     assert.equal(resolveStallSeconds([role]), 600);
-    for (const value of [0, 0.5, 30, 300, 3600]) {
-      assert.equal(resolveWaitSeconds([role], value), value);
+    for (const [value, expected] of [[0, 300], [0.5, 300], [30, 300], [299, 300], [300, 300], [3600, 3600]]) {
+      assert.equal(resolveWaitSeconds([role], value), expected);
       assert.equal(resolveStallSeconds([role], value), value);
     }
     for (const value of [-1, NaN, Infinity, "30", null]) {
@@ -82,17 +82,22 @@ test("phase1 waits default to 300 seconds with independent inactivity and explic
   }
 });
 
-test("phase1 zero wait is a snapshot and does not refresh or change the child", async () => {
+test("phase1 raises a sub-minimum wait to the floor instead of returning a snapshot", async () => {
+  let now = 0;
+  const waits = [];
   const running = snapshot("running");
   const result = await observeSnapshots({
     initialSnapshots: [running],
-    now: () => 0,
+    now: () => now,
     waitSeconds: resolveWaitSeconds(["implementer"], 0),
     stallSeconds: 0,
-    wait: async () => { throw new Error("must not wait"); },
-    refresh: async () => { throw new Error("must not refresh"); },
+    pollIntervalMs: 1_000_000,
+    wait: async (ms) => { waits.push(ms); now += ms; },
+    refresh: async () => [running],
   });
   assert.equal(result.reason, "deadline");
+  assert.equal(result.waitSeconds, 300);
+  assert.deepEqual(waits, [300_000]);
   assert.equal(running.job.state, "running");
 });
 
@@ -116,11 +121,12 @@ test("phase1 wait_many wakes on each newly terminal job but not an initial termi
       now: () => now,
       waitSeconds: 2,
       stallSeconds: 0,
+      pollIntervalMs: 300_000,
       wait: async (ms) => { now += ms; },
       refresh: async () => { refreshes += 1; return result.snapshots; },
     });
     assert.equal(next.reason, "deadline", state);
-    assert.equal(refreshes, 3, state);
+    assert.equal(refreshes, 2, state);
     assert.equal(running.job.state, "running");
   }
 });
@@ -129,7 +135,7 @@ test("wait policy uses role-independent defaults for mixed and legacy roles", ()
   for (const roles of [["scout", "implementer"], ["unknown"], []]) {
     assert.equal(resolveWaitSeconds(roles), DEFAULT_WAIT_SECONDS);
     assert.equal(resolveWaitSeconds(roles, 300), 300);
-    assert.equal(resolveWaitSeconds(roles, 0), 0);
+    assert.equal(resolveWaitSeconds(roles, 0), 300);
     assert.equal(resolveStallSeconds(roles), DEFAULT_STALL_SECONDS);
     assert.equal(resolveStallSeconds(roles, 30), 30);
     assert.equal(resolveStallSeconds(roles, 0), 0);
@@ -301,11 +307,13 @@ test("stallSeconds zero observes through the deadline", async () => {
     now: () => now,
     waitSeconds: 2,
     stallSeconds: 0,
+    pollIntervalMs: 300_000,
   });
 
   assert.equal(result.reason, "deadline");
-  assert.deepEqual(waits, [1000, 1000]);
-  assert.equal(refreshes, 2);
+  assert.equal(result.waitSeconds, 300);
+  assert.deepEqual(waits, [300_000]);
+  assert.equal(refreshes, 1);
   assert.equal(running.job.state, "running");
 });
 

@@ -86,4 +86,7 @@ export const CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES = Object.freeze([
   ...START_TOOL_NAMES,
   "subagent_send",
   "subagent_interrupt",
+  "agent_task_authorize",
+  "agent_plan_authorize",
+  "agent_authorization",
 ]);

@@ -2,6 +2,16 @@ export const DEFAULT_WAIT_SECONDS = 300;
 export const DEFAULT_STALL_SECONDS = 600;
 export const WAIT_POLL_INTERVAL_MS = 1000;
 
+/**
+ * Shortest explicit observation window.
+ *
+ * A short window hands control back to the caller before any event has
+ * happened, which is what turns an observation into polling. Raising small
+ * windows to this floor keeps the caller parked instead. Completion, failure,
+ * pending approval, receipt changes and inactivity still return early.
+ */
+export const MINIMUM_WAIT_SECONDS = DEFAULT_WAIT_SECONDS;
+
 const TERMINAL_STATES = new Set([
   "completed",
   "failed",
@@ -43,13 +53,18 @@ export function defaultWaitSeconds(_agent) {
 
 /**
  * Resolve a wait window in seconds; roles are accepted for caller compatibility.
- * Omission uses 300 seconds, zero requests a snapshot. Reject non-finite or
- * negative explicit values without mutating any job.
+ * Omission uses 300 seconds. Explicit values below 300 seconds, including zero
+ * and fractions, are raised to 300 so a short window cannot degrade into
+ * polling. Reject non-finite or negative explicit values without mutating any
+ * job.
  */
 export function resolveWaitSeconds(_agents, explicitWaitSeconds) {
   return explicitWaitSeconds === undefined
     ? DEFAULT_WAIT_SECONDS
-    : requireSeconds(explicitWaitSeconds, "waitSeconds");
+    : Math.max(
+      MINIMUM_WAIT_SECONDS,
+      requireSeconds(explicitWaitSeconds, "waitSeconds"),
+    );
 }
 
 /**
@@ -140,8 +155,9 @@ export function evaluateObservation(snapshots, options) {
 /**
  * Observe one or two snapshots through a single refresh loop.
  *
- * The caller owns snapshot loading and cancellation. A cancelled wait rejects from
- * `wait` and never changes the observed child state.
+ * The caller owns snapshot loading and cancellation. Explicit windows below the
+ * minimum are raised to it so a short window cannot degrade into polling. A
+ * cancelled wait rejects from `wait` and never changes the observed child state.
  */
 export async function observeSnapshots(options) {
   const {
@@ -157,7 +173,10 @@ export async function observeSnapshots(options) {
   if (!Array.isArray(initialSnapshots) || initialSnapshots.length === 0) {
     throw new Error("Observation requires at least one job snapshot");
   }
-  const effectiveWaitSeconds = requireSeconds(waitSeconds, "waitSeconds");
+  const effectiveWaitSeconds = resolveWaitSeconds(
+    initialSnapshots.map((snapshot) => snapshot?.job?.agent),
+    waitSeconds,
+  );
   const effectiveStallSeconds = resolveStallSeconds(
     initialSnapshots.map((snapshot) => snapshot?.job?.agent),
     stallSeconds,

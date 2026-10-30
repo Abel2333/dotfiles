@@ -22,7 +22,13 @@ for (const name of ["subagent_followup", "subagent_followup_bound"]) {
     }
     const runningScout = { ...job, job: { ...job.job, state: "running", mode: "research" } };
     const runningReceipt = { ...result, message: { ...result.message, details: { action: "start", jobs: [runningScout] } } };
-    assert.equal(await evaluateParentToolCall({ toolName: "write", input: { path: "file" } }, { branch: [pending, runningReceipt], env: {} }), undefined);
+    const runningWrite = await evaluateParentToolCall({ toolName: "write", input: { path: "file" } }, { branch: [pending, runningReceipt], env: {} });
+    assert.equal(runningWrite?.block, true);
+    assert.match(runningWrite.reason, /task authorization/);
+    assert.equal(await evaluateParentToolCall(
+      { toolName: "write", input: { path: "file" } },
+      { branch: [pending, runningReceipt], env: {}, authorizeParent: () => true },
+    ), undefined);
     const retained = collectBranchDelegation([pending, result]);
     assert.deepEqual([...retained.startedJobIds], ["new"]);
     assert.equal(retained.pendingStarts.length, 0);

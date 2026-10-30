@@ -19,6 +19,64 @@
   jobs, status, and accepted evidence. Reference them at meaningful checkpoints
   without mirroring each job, status, or counter. Goal use remains conditional.
 
+## Authorization Boundaries
+- A proposal, plan request, or discussion of how to change something does not
+  authorize implementation, even when the edit is small or reversible. Global
+  behavior and execution-permission changes need explicit user approval and a
+  plan before any files change.
+- In strict mode, formal implementation needs a matching active scope grant:
+  implementer launches of any kind (fresh, follow-up, resume) and parent native
+  `write`/`edit`. Create it with one trusted decision through
+  `agent_plan_authorize` for a ready local plan or `agent_task_authorize` for a
+  structured lightweight brief. Reads, tests, shell/Python exploration, plan
+  edits, and scout/reviewer/feasibility subagents need no implementation
+  approval; this is an intentional workflow capability, not a filesystem
+  sandbox, so choose an isolated workspace before running experiments.
+  Chat text, plan status, goal state, transcript records, and model-supplied
+  boolean fields never replace that decision. Security approvals and the Git,
+  Secrets, Destructive Operations, and External Side Effects rules stay
+  independent.
+- One decision covers the frozen approved scope across phases, dialogues,
+  repeated implementer launches, follow-up/resume, reload/restart, and declared
+  same-repository worktrees. Progress, tests, goal revisions, ordinary Git
+  commits, and model routing do not expire it. A material scope change (new
+  paths, deployment targets, intent, or `scopeRevision`) needs a new decision;
+  documentation-only or progress-only edits do not. Each execution still
+  revalidates its actual workspace, model, leases, root and checkout; a failed
+  launch check rejects that dispatch without revoking the grant.
+- Stop and revocation are separate. Settlement, stopping the current run, and
+  session transitions do not revoke. `complete` closes only the whole
+  plan/lightweight task family when no associated execution is active, pending,
+  or unconfirmed; finishing a subtask never completes it. Unrelated roles, other
+  grant families and their pending launches do not block it. Close the whole
+  work with the model-only `agent_authorization` tool when the accepted plan or
+  lightweight task is done instead of asking the user to hand-close each
+  finished phase. `revoke` closes new admission for every approved revision,
+  fences late UI responses (including a pending amendment), and stops only that
+  family's in-flight jobs through the existing control/interrupt/abort proof
+  path, reporting unverified stops as unconfirmed. `agent_authorization` can
+  only `status`, `complete` or `revoke`; it never approves, creates or widens a
+  scope and is unavailable to children.
+- The selected grant is pinned per session; another session cannot silently
+  redirect it. Session selection follows the workflow presentation (`light` or
+  `plan`), while native and child authority stays bound to the immutable
+  snapshot, so a metadata-only light-to-plan upgrade reuses the same decision.
+  A new session in a same-repository worktree restores the approved scope
+  without another window. Child native writes are checked against the
+  runtime-owned approved scope and existing role/root rules; deployment targets
+  stay parent-only; shell and Python execution is not a file sandbox.
+- Git commands require explicit execute authorization; they are not read-only
+  because Git configuration, fsmonitor and external conversion can run
+  programs. Verified `memory_search` and `exa_search` remain read-only;
+  `memory_save` is available in strict mode through the memory extension's own
+  content and safety validation. It remains a durable write, not a read-only tool,
+  and needs no project file/execute grant. Other effects still require authorization.
+- Prefer substantial execution delegation when context size, attention, model
+  fit, or speed make it valuable. Keep validated read-only inspection,
+  adjudication, final acceptance, and small clearly authorized direct fixes in
+  the parent. In persistent TUI/RPC sessions, wait for one meaningful event
+  instead of polling.
+
 ## Scripting
 - Prefer Bash for simple scripts (`#!/usr/bin/env bash`).
 - Use Python when it is substantially clearer, safer, or more maintainable for

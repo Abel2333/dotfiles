@@ -30,6 +30,7 @@ import {
 } from "./lease-scope.mjs";
 import { truncateUtf8 } from "./limits.mjs";
 import { prepareAgentLaunch } from "./runner";
+import { validatePlanGrant } from "./plan-execution.mjs";
 import type {
   ActivityEvent,
   AgentConfig,
@@ -42,6 +43,8 @@ import type {
   LaunchConfig,
   LeaseHandle,
   LeaseReference,
+  ParentTaskOwner,
+  PlanGrant,
   PreparedWorkspace,
   ProcessIdentityState,
   ProcessRecord,
@@ -82,6 +85,25 @@ const SUPERVISOR_TERMINATION_GRACE_MS = 6500;
 const SESSION_OUTPUT_READ_CAP = 256 * 1024;
 const SESSION_JSON_LINE_CAP = 4 * 1024 * 1024;
 const ACTIVITY_JSON_LINE_CAP = 64 * 1024;
+
+function ownerPath(jobDir: string): string {
+  return path.join(jobDir, "parent-owner.json");
+}
+
+function validateParentOwner(owner: ParentTaskOwner | undefined): ParentTaskOwner | undefined {
+  if (owner === undefined) return undefined;
+  if (owner.version !== 1 || !/^[0-9a-f-]{36}$/i.test(owner.parentTaskId) ||
+      !Number.isSafeInteger(owner.parentPid) || owner.parentPid <= 0 ||
+      typeof owner.parentStartToken !== "string" || !owner.parentStartToken ||
+      typeof owner.sessionId !== "string" || !owner.sessionId ||
+      typeof owner.branchId !== "string" || !owner.branchId) {
+    throw new Error("Trusted parent owner identity is invalid");
+  }
+  if (procStartToken(owner.parentPid) !== owner.parentStartToken) {
+    throw new Error("Trusted parent owner process identity changed before dispatch");
+  }
+  return Object.freeze({ ...owner });
+}
 
 function emptyUsage(): UsageStats {
   return {
@@ -518,6 +540,17 @@ function procCommandLine(pid: number): string | undefined {
 
 function probeProcess(pid: number): "alive" | "dead" | "unverified" {
   if (!Number.isSafeInteger(pid) || pid <= 0) return "dead";
+  // A zombie or exiting process cannot execute or own work, even when its
+  // parent has not reaped it yet. Treat it as dead instead of unverified so
+  // cross-process stop proof can converge.
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const state = raw.slice(raw.lastIndexOf(")") + 2).trim()[0];
+    if (state === "Z" || state === "X") return "dead";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ESRCH") return "dead";
+  }
   try {
     process.kill(pid, 0);
     return "alive";
@@ -1161,11 +1194,15 @@ export async function startJob(options: {
   feasibilityLease?: LeaseHandle;
   implementerLeases?: LeaseHandle[];
   guardPath: string;
+  parentOwner?: ParentTaskOwner;
+  planGrant?: PlanGrant;
   followup?: Awaited<ReturnType<typeof readFollowupSource>>;
   resume?: Awaited<ReturnType<typeof readResumeSource>>;
   beforeDispatch?: () => Promise<void>;
 }): Promise<JobSnapshot> {
   const id = options.id;
+  const parentOwner = validateParentOwner(options.parentOwner);
+  const planGrant = options.planGrant === undefined ? undefined : validatePlanGrant(options.planGrant);
   const leases = ownedJobLeases(options);
   const jobDir = path.join(JOBS_ROOT, id);
   const sessionDir = path.join(jobDir, "sessions");
@@ -1203,6 +1240,7 @@ export async function startJob(options: {
     workspace: options.workspace.record,
     leases: leases.map((lease) => leaseReference(lease)) as LeaseReference[],
     goalBinding: options.task.goalBinding,
+    planGrant,
     continuation: (options.resume ?? options.followup)?.provenance,
     transport: "rpc",
     interruptCapability: 1,
@@ -1226,6 +1264,7 @@ export async function startJob(options: {
       updatedAt: now,
     } satisfies ProcessRecord);
     await atomicWriteJson(jobPath(jobDir), job);
+    if (parentOwner) await atomicWriteJson(ownerPath(jobDir), parentOwner);
     await atomicWriteJson(livePath(jobDir), live);
   } catch (error) {
     await fs.promises.rm(jobDir, { recursive: true, force: true });
@@ -1247,6 +1286,7 @@ export async function startJob(options: {
       model: options.model,
       workspace: options.workspace,
       guardPath: options.guardPath,
+      planGrant,
       followup: options.followup,
       resume: options.resume,
     });
@@ -1852,6 +1892,114 @@ export async function cleanupJob(
   await releasePersistedJobLeases(snapshot.job, true);
   await fs.promises.rm(snapshot.job.jobDir, { recursive: true, force: true });
   return snapshot.job;
+}
+
+/**
+ * List retained jobs tied to one runtime-owned plan grant.
+ *
+ * A job freezes the exact immutable snapshot it runs under, while lifecycle
+ * operations address the whole work family. Matching either the family key or
+ * the snapshot key therefore lets family completion and revocation reach jobs
+ * bound to any approved revision, whichever reference the caller holds.
+ *
+ * Cross-process revocation uses this instead of parent memory so that a job
+ * started by another session or an earlier process is still found. Only the
+ * job record is read; lifecycle reconciliation happens when each job is
+ * inspected.
+ *
+ * @param key Plan authorization family or snapshot reference key.
+ * @returns Retained job records whose frozen grant matches the key.
+ */
+export async function collectGrantJobs(key: string): Promise<SubagentJobRecord[]> {
+  if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid plan grant key");
+  await fs.promises.mkdir(JOBS_ROOT, { recursive: true, mode: 0o700 });
+  const entries = await fs.promises.readdir(JOBS_ROOT, { withFileTypes: true });
+  const jobs: SubagentJobRecord[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    try {
+      const record = await readJson<SubagentJobRecord>(jobPath(path.join(JOBS_ROOT, entry.name)));
+      const grant = record?.planGrant;
+      if (grant && (grant.familyKey === key || grant.key === key)) jobs.push(record);
+    } catch {
+      // Malformed or unrelated job directories never grant authority.
+    }
+  }
+  return jobs;
+}
+
+/** Report whether a retained job still owns a live or unconfirmed execution. */
+function grantJobActive(snapshot: JobSnapshot): boolean {
+  return (
+    !TERMINAL_JOB_STATES.has(snapshot.job.state) ||
+    (snapshot.job.interruptCapability === 1 && snapshot.execution?.state !== "stopped") ||
+    snapshot.supervisorIdentity === "owned" || snapshot.supervisorIdentity === "unverified" ||
+    snapshot.childIdentity === "owned" || snapshot.childIdentity === "unverified"
+  );
+}
+
+/**
+ * Inspect every retained job associated with one plan grant family.
+ *
+ * @param key Plan authorization family or snapshot reference key.
+ * @returns Active job IDs and associated jobs whose evidence could not be read.
+ *   Unreadable jobs fail closed so completion cannot ignore them.
+ */
+export async function inspectGrantJobs(key: string): Promise<{ active: string[]; unconfirmed: string[] }> {
+  const active: string[] = [];
+  const unconfirmed: string[] = [];
+  for (const record of await collectGrantJobs(key)) {
+    try {
+      const snapshot = await getJobSnapshot(record.id);
+      if (grantJobActive(snapshot)) active.push(record.id);
+    } catch {
+      unconfirmed.push(record.id);
+    }
+  }
+  return { active, unconfirmed };
+}
+
+/**
+ * Stop retained executions belonging to one closed plan grant family.
+ *
+ * Uses the existing control gate, interrupt request and abort/proof path, then
+ * waits a bounded time for the supervisor's real stop seal. Other grants and
+ * sessions are not touched. A stop that cannot be verified stays unconfirmed
+ * instead of being reported as success.
+ *
+ * @param key Plan authorization family or snapshot reference key.
+ * @returns Verified stopped job IDs and unconfirmed stop descriptions.
+ */
+export async function stopGrantJobs(key: string): Promise<{ stopped: string[]; unconfirmed: string[] }> {
+  const stopped: string[] = [];
+  const unconfirmed: string[] = [];
+  for (const record of await collectGrantJobs(key)) {
+    let snapshot: JobSnapshot;
+    try {
+      snapshot = await getJobSnapshot(record.id);
+    } catch {
+      unconfirmed.push(`${record.id}:unavailable`);
+      continue;
+    }
+    if (!grantJobActive(snapshot)) continue;
+    try {
+      // Cooperative interrupt requires the frozen RPC launch contract; other
+      // capable jobs still stop through the supervisor abort and proof path.
+      if (snapshot.job.interruptCapability && snapshot.job.transport === "rpc") await interruptJob(record.id, () => {});
+      let after = await abortJob(record.id);
+      const deadline = Date.now() + 15_000;
+      let inspectError: unknown;
+      while (grantJobActive(after) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        try { after = await getJobSnapshot(record.id); } catch (error) { inspectError = error; break; }
+      }
+      if (grantJobActive(after)) unconfirmed.push(`${record.id}:${after.job.state}/${after.execution?.state ?? "legacy"}/${after.supervisorIdentity}/${after.childIdentity}${inspectError ? `/${inspectError instanceof Error ? inspectError.message : String(inspectError)}` : ""}`);
+      else stopped.push(record.id);
+    } catch (error) {
+      unconfirmed.push(`${record.id}:${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return { stopped, unconfirmed };
 }
 
 export async function findJobUsingWorkspace(

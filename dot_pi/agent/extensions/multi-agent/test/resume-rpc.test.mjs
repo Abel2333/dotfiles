@@ -83,7 +83,15 @@ for (const [role, mode, ending] of [["scout", "research", "user-only"], ["review
         if (options.task.agent === "implementer") assert.equal(launch.env.PI_SECURITY_APPROVAL_DIR, path.join(jobDir, "approvals"));
         const prompt = fs.readFileSync(launch.args[launch.args.indexOf("--append-system-prompt") + 1], "utf8");
         assert.match(prompt, /Inspect the current files and rerun relevant verification/);
-        assert.match(prompt, /Old approvals/);
+        assert.match(prompt, /Old per-execution tickets/);
+        assert.doesNotMatch(prompt, /Prior authorization does not carry forward|Old approvals.*do not authorize this run/);
+        if (options.task.agent === "implementer") {
+          assert(options.planGrant, "the public continuation launch carries an active scope grant");
+          assert.match(prompt, /current runtime-provided active scope grant authorizes this continuation/);
+          assert.match(prompt, /Plan grant fixture-work revision 1 is enforced/);
+        } else {
+          assert.match(prompt, /No scope grant is provided by this runtime/);
+        }
         if (options.task.workspace === "scratch") {
           assert.match(prompt, /Preserve all current partial artifacts/);
           assert.match(prompt, /Continue the existing experiment/);

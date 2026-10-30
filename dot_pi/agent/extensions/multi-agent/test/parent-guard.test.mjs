@@ -5,7 +5,6 @@ import * as path from "node:path";
 import test from "node:test";
 import {
   EXPLORATION_BUDGET_LIMIT,
-  PARENT_GUARDED_TOOL_NAMES,
   collectBranchDelegation,
   evaluateParentToolCall as evaluateRawParentToolCall,
   isFinalVerificationBash,
@@ -15,8 +14,12 @@ import {
 } from "../parent-guard.mjs";
 
 function evaluateParentToolCall(event, options = {}) {
-  return evaluateRawParentToolCall(event, { env: {}, ...options });
+  return evaluateRawParentToolCall(event, { env: {}, authorizeParent: () => true, ...options });
 }
+
+const READ_ONLY_PARENT_TOOL_NAMES = ["read", "grep", "find", "ls", "memory_search", "exa_search"];
+const EFFECT_PARENT_TOOL_NAMES = ["bash", "powershell", "python", "edit", "write"];
+const PARENT_TOOL_NAMES = [...READ_ONLY_PARENT_TOOL_NAMES, ...EFFECT_PARENT_TOOL_NAMES];
 
 function user(id) {
   return {
@@ -151,6 +154,84 @@ function bashEvent(command) {
   return { toolName: "bash", input: { command } };
 }
 
+test("preapproval execution still routes through independent security", async () => {
+  for (const command of ["git diff", "git status --short", "git diff --check", "git log --oneline"]) {
+    assert.equal(await evaluateRawParentToolCall(bashEvent(command), { env: {} }), undefined, command);
+  }
+});
+
+test("strict mode denies formal writes and unknown effects without authorization", async () => {
+  for (const call of [event("edit"), event("write"),
+    { toolName: "unknown_nested_tool", input: {} }]) {
+    assert.equal((await evaluateRawParentToolCall(call, { env: {} }))?.block, true, call.toolName);
+  }
+  for (const call of [bashEvent("touch output"), event("powershell"), event("python")]) {
+    assert.equal(await evaluateRawParentToolCall(call, { env: {} }), undefined, call.toolName);
+  }
+});
+
+test("formal file effects require a task grant", async () => {
+  for (const toolName of ["edit", "write"]) {
+    const call = event(toolName);
+    assert.equal(await evaluateParentToolCall(call, { branch: workflowBranch("scout", "running") }), undefined, toolName);
+    assert.equal((await evaluateRawParentToolCall(call, { env: {} }))?.block, true, toolName);
+  }
+});
+
+test("verified read-only search tools remain available", async () => {
+  for (const toolName of ["memory_search", "exa_search"]) {
+    assert.equal(await evaluateRawParentToolCall({ toolName, input: {} }, { env: {} }), undefined, toolName);
+  }
+});
+
+test("strict mode routes durable memory writes without a project execution grant", async () => {
+  const call = {
+    toolName: "memory_save",
+    input: { scope: "user", kind: "preference", subject: "fixture", content: "A durable user preference." },
+  };
+  for (const branch of [[], workflowBranch("implementer", "running"), workflowBranch("reviewer", "running"),
+    [startCall("pending-memory-fixture", "implementer")]]) {
+    assert.equal(await evaluateRawParentToolCall(call, { env: {}, branch }), undefined);
+    assert.equal((await evaluateRawParentToolCall(event("write"), { env: {}, branch }))?.block, true);
+  }
+  assert.equal(await evaluateRawParentToolCall(call, { env: {}, authorizeParent: () => false }), undefined);
+  assert.equal((await evaluateRawParentToolCall({ toolName: "memory_delete", input: {} }, { env: {} }))?.block, true);
+});
+
+test("strict mode routes known orchestration and goal tools to their own validators", async () => {
+  for (const toolName of [
+    "subagent", "subagent_interrupt", "subagent_send", "subagent_metrics",
+    "subagent_start", "subagent_start_many", "subagent_start_bound",
+    "subagent_start_many_bound", "subagent_followup", "subagent_followup_bound",
+    "subagent_resume", "subagent_resume_bound", "agent_goal", "agent_goal_set",
+    "agent_goal_revise", "agent_goal_record", "agent_goal_reaccept",
+    "agent_goal_complete", "agent_goal_abandon", "agent_task_authorize", "agent_plan_authorize",
+    "agent_authorization",
+  ]) {
+    assert.equal(
+      await evaluateRawParentToolCall({ toolName, input: {} }, { env: {} }),
+      undefined,
+      toolName,
+    );
+  }
+});
+
+test("the model-only authorization management tool stays excluded from children", async () => {
+  const { CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES } = await import("../startup-contract.mjs");
+  assert(CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES.includes("agent_authorization"));
+  // Parent guard sends it to its own validators instead of applying write rules.
+  assert.equal(await evaluateRawParentToolCall({ toolName: "agent_authorization", input: { action: "status", kind: "light" } }, { env: {} }), undefined);
+});
+
+test("strict mode keeps bounded reads and safe plans available without effects", async () => {
+  for (const call of [event("read"), event("grep"), event("find"), event("ls"),
+    { toolName: "read", input: { path: "plans/plan.md" } },
+    { toolName: "write", input: { path: "plans/plan.md" } },
+    bashEvent("pwd"), bashEvent("node --check source.mjs")]) {
+    assert.equal(await evaluateRawParentToolCall(call, { env: {} }), undefined, call.toolName);
+  }
+});
+
 const INSPECTION_CONFLICTS = [
   ["active implementer", workflowBranch("implementer", "running")],
   ["active reviewer", workflowBranch("reviewer", "running")],
@@ -183,22 +264,33 @@ for (const command of [
   "git log -- src/file.ts",
   "git diff -- a b",
   "git show -- plan.md",
-  "sort -- file",
   "git log -- --output=filename",
-  "sort -- --output=filename",
 ]) {
-  test(`MT-002 permits inspection option terminators: ${command}`, async () => {
+  test(`MT-002 git option terminators still require execute authorization: ${command}`, async () => {
     for (const [label, branch] of INSPECTION_CONFLICTS) {
+      assert.equal((await evaluateParentToolCall(bashEvent(command), { branch }))?.block, true, label);
+    }
+  });
+}
+
+for (const command of ["sort -- file", "sort -- --output=filename"]) {
+  test(`MT-002 safe option terminators remain read-only inspection: ${command}`, async () => {
+    for (const [label, branch] of INSPECTION_CONFLICTS) {
+      assert.equal(isReadOnlyBash(command), true, command);
       assert.equal(await evaluateParentToolCall(bashEvent(command), { branch }), undefined, label);
     }
   });
 }
 
-test("inspection controls preserve ordinary file and git grep and block real output flags", async () => {
+test("inspection controls preserve ordinary file operations and block Git or real output flags", async () => {
   for (const [label, branch] of INSPECTION_CONFLICTS) {
-    for (const command of ["file src/file.ts", "file -b --mime-type src/file.ts",
-      "git grep -n needle", "git grep -F needle -- src", "sort -r file"]) {
+    for (const command of ["file src/file.ts", "file -b --mime-type src/file.ts", "sort -r file"]) {
+      assert.equal(isReadOnlyBash(command), true, command);
       assert.equal(await evaluateParentToolCall(bashEvent(command), { branch }), undefined, `${label}: ${command}`);
+    }
+    for (const command of ["git grep -n needle", "git grep -F needle -- src"]) {
+      assert.equal(isReadOnlyBash(command), false, command);
+      assert.equal((await evaluateParentToolCall(bashEvent(command), { branch }))?.block, true, `${label}: ${command}`);
     }
     for (const command of ["git log --output=out -- src/file.ts", "git diff --out out -- a b",
       "git show --output out -- plan.md", "sort --output=out -- file",
@@ -236,7 +328,7 @@ test("phase1 keeps inspection available during every active role", async () => {
   for (const agent of ["scout", "feasibility", "reviewer", "implementer"]) {
     const branch = workflowBranch(agent, "running");
     for (const call of [event("read"), event("grep"), event("find"), event("ls"),
-      bashEvent("git diff --stat"), bashEvent("node --check source.mjs"),
+      bashEvent("node --check source.mjs"),
       { toolName: "read", input: { path: "plans/plan.md" } }]) {
       assert.equal(await evaluateParentToolCall(call, { branch }), undefined, agent);
     }
@@ -313,14 +405,14 @@ test("phase1 advisories recognize owned results from a prior user turn", () => {
 test("active scouts allow independent parent work through the security gate", async () => {
   const branch = workflowBranch("scout", "running");
   assert.equal(collectBranchDelegation(branch).activeJobs.length, 1);
-  for (const toolName of PARENT_GUARDED_TOOL_NAMES) {
+  for (const toolName of PARENT_TOOL_NAMES) {
     assert.equal(await evaluateParentToolCall(event(toolName), { branch }), undefined, toolName);
   }
 });
 
 test("same-batch read-only scout starts allow independent sibling tools", async () => {
   const branch = [user("same-batch-user"), startCall("same-batch-start", "scout")];
-  for (const toolName of [...PARENT_GUARDED_TOOL_NAMES, "subagent"]) {
+  for (const toolName of [...PARENT_TOOL_NAMES, "subagent"]) {
     assert.equal(await evaluateParentToolCall(event(toolName), { branch }), undefined, toolName);
   }
 });
@@ -531,11 +623,11 @@ test("strict mode blocks active writer effects while preserving plans", async ()
   assert.equal(mutatingBash?.block, true);
   assert.match(mutatingBash.reason, /shared workspace writer or reviewer/);
   assert.equal(
-    await evaluateParentToolCall(
+    (await evaluateParentToolCall(
       { toolName: "bash", input: { command: "git diff --check" } },
       { branch, cwd: "/workspace/project" },
-    ),
-    undefined,
+    ))?.block,
+    true,
   );
   assert.equal(isReadOnlyBash("sort -o output.txt input.txt"), false);
 });
@@ -671,13 +763,21 @@ test("phase1 feasibility writes conflict only when isolation is not proven", asy
   }
 });
 
-test("read-only bash rejects git output, config, and fd exec escapes", () => {
+test("read-only bash rejects all Git commands, output, config, and fd exec escapes", () => {
   const rejected = [
+    "git diff",
+    "git diff --check",
+    "git diff --stat",
+    "git status --short",
+    "git log --oneline -5",
+    "git show HEAD",
     "git diff --output=src/file.ts",
     "git log --output build/log.txt",
     "git show --output=out.patch HEAD",
     "git -c diff.external=evil diff",
     "git --config-env=diff.external=ENV diff",
+    "git -p status",
+    "git --paginate status",
     "git diff --ext-diff",
     "git diff --textconv",
     "fd -x rm",
@@ -692,15 +792,12 @@ test("read-only bash rejects git output, config, and fd exec escapes", () => {
   }
 
   const allowed = [
-    "git diff --check",
-    "git diff --stat",
-    "git status --short",
-    "git log --oneline -5",
-    "git show HEAD",
     "fd -e ts pattern src",
     "fd pattern src",
     "find src -name '*.ts'",
     "rg pattern src",
+    "file -b --mime-type src/file.ts",
+    "sort -r src/file.ts",
   ];
   for (const command of allowed) {
     assert.equal(isReadOnlyBash(command), true, command);
@@ -793,21 +890,26 @@ test("nested Markdown plans stay writable while active and reject escape paths",
   assert.equal(symlinkWrite?.block, true);
 });
 
-test("final verification stays available during an active writer", async () => {
+test("final verification stays available during an active writer for non-Git checks", async () => {
   const branch = workflowBranch("implementer", "running");
 
   for (const command of [
     "sha256sum dot_pi/agent/extensions/security/gate.ts",
     "cmp left.txt right.txt",
-    "git diff --check -- dot_pi/agent/extensions/security/gate.ts",
     "node --check dot_pi/agent/extensions/multi-agent/parent-guard.mjs",
   ]) {
     assert.equal(isFinalVerificationBash(command), true, command);
-    assert.equal(
-      await evaluateParentToolCall(bashEvent(command), { branch }),
-      undefined,
-      command,
-    );
+    assert.equal(await evaluateParentToolCall(bashEvent(command), { branch }), undefined, command);
+  }
+
+  for (const command of [
+    "git diff --check -- dot_pi/agent/extensions/security/gate.ts",
+    "git diff --check",
+    "git status --short",
+  ]) {
+    assert.equal(isFinalVerificationBash(command), false, command);
+    assert.equal(isReadOnlyBash(command), false, command);
+    assert.equal((await evaluateParentToolCall(bashEvent(command), { branch }))?.block, true, command);
   }
 
   const arbitraryNode = await evaluateParentToolCall(
@@ -817,13 +919,12 @@ test("final verification stays available during an active writer", async () => {
   assert.equal(arbitraryNode?.block, true);
 });
 
-test("final verification permits only bounded integrity and syntax commands", () => {
+test("final verification permits only bounded non-Git integrity and syntax commands", () => {
   for (const command of [
     "sha256sum source.mjs",
     "cmp -s first.mjs second.mjs",
-    "git diff --check",
-    "git diff --check -- source.mjs test/source.test.mjs",
     "node --check source.mjs",
+    "bun --check source.mjs",
   ]) {
     assert.equal(isFinalVerificationBash(command), true, command);
   }
@@ -833,6 +934,8 @@ test("final verification permits only bounded integrity and syntax commands", ()
     "sha256sum --check hashes.txt",
     "cmp first.mjs second.mjs third.mjs",
     "cmp -l first.mjs second.mjs",
+    "git diff --check",
+    "git diff --check -- source.mjs test/source.test.mjs",
     "git diff --check --output=out.patch",
     "node script.mjs --check",
     "node --check source.mjs | tee output.txt",
@@ -849,17 +952,16 @@ test("static verification requires bare executable tokens and executable checks 
   const allowedFinal = [
     "sha256sum source.mjs",
     "cmp first.mjs second.mjs",
-    "git diff --check",
     "node --check source.mjs",
     "bun --check source.mjs",
   ];
   for (const command of allowedFinal) {
     assert.equal(isFinalVerificationBash(command), true, command);
-    assert.equal(
-      await evaluateParentToolCall(bashEvent(command), { branch }),
-      undefined,
-      command,
-    );
+    assert.equal(await evaluateParentToolCall(bashEvent(command), { branch }), undefined, command);
+  }
+  for (const command of ["git diff --check", "git diff --check -- source.mjs test/source.test.mjs"]) {
+    assert.equal(isFinalVerificationBash(command), false, command);
+    assert.equal((await evaluateParentToolCall(bashEvent(command), { branch }))?.block, true, command);
   }
 
   const executableChecks = [

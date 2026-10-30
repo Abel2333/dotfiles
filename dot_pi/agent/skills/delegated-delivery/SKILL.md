@@ -86,9 +86,11 @@ accepts the new evidence independently. Completed sources require verified
 inactive execution and retained branch ownership. New completed reviewer/writer
 sources require normal-completion stop proof, no interruption, released source
 resources and strict paired history. Legacy completed scouts retain their history
-compatibility; completed feasibility is unsupported. Repeat fresh scope and task
-authorization: writers need approved implementation/remediation, project
-confirmation and fresh writer/capacity leases. Reviewers remain static/read-only.
+compatibility; completed feasibility is unsupported. Reuse the active plan/task
+scope grant for writer follow-up/resume when it still covers the project; per-execution
+workspace/model/lease/branch checks still run before dispatch, and the parent must
+obtain a new trusted decision only for a material scope change. Reviewers remain
+static/read-only.
 Inspect current files; old verdicts, approvals and test results are background.
 Current dirty work is preserved. Pending follow-ups protect parent effects as
 unknown roles until a retained launch establishes the role. Dispatch commits
@@ -125,9 +127,10 @@ For new work after confirmed interruption, use `subagent_resume` with only owned
 `goalBinding`. The source fixes role, exact model/thinking, mode and existing
 workspace. All six supported role/mode pairs are eligible only with verified
 stopped execution, complete safe history and released source resources. Ordinary
-resume requires an unbound source and never reads goal state. Old approvals,
-acceptance, verdicts and tests are historical; reinspect current files and rerun
-relevant verification. Resume creates a new execution and official session fork,
+resume requires an unbound source and never reads goal state. Old per-execution
+tickets, acceptance, verdicts and tests are historical; the current runtime's
+active scope grant can authorize the continuation within its approved scope.
+Reinspect current files and rerun relevant verification. Resume creates a new execution and official session fork,
 never replays tools, repairs history, recreates missing workspaces or restores
 Python/process memory. Both tools are excluded from every child. See
 [resume after confirmed interruption](../../extensions/multi-agent/README.md#resume-after-confirmed-interruption)
@@ -193,6 +196,42 @@ does not need to load `delegated-delivery` merely to use that workflow.
 
 ## Dispatch Rules
 
+- A proposal, a plan request, or a discussion of a small edit is not
+  implementation authorization. Global behavior and execution-permission changes
+  need explicit user approval and a plan before editing. An audit-only request is
+  not implementation scope.
+- In strict mode, exploration needs no implementation approval: reads, tests,
+  shell/Python experiments, plan edits, and scout/reviewer/feasibility subagents
+  are available. This is a workflow capability, not a filesystem sandbox; choose
+  an isolated workspace for experiments with side effects. Formal implementation
+  needs a matching active scope grant: implementer launches of any kind (fresh,
+  follow-up, resume) and parent native `write`/`edit`.
+- Create the grant with one trusted decision: `agent_plan_authorize` for a ready
+  local plan, or `agent_task_authorize` with the structured lightweight brief
+  (`workId`, `scopeRevision`, title, objective, constraints, verification, write
+  scopes, deployment targets, workspace policy). The window is one short
+  `Cancel`/`Approve` selection with no mandatory editor. The same frozen scope is
+  reused across phases, repeated implementer launches, follow-up/resume,
+  reload/restart, and declared same-repository worktrees; do not ask again per
+  launch. Material scope or `scopeRevision` changes need a new decision; progress
+  and record-only edits do not.
+- Every execution still revalidates its actual workspace, model, leases, root and
+  checkout before dispatch, so a changed workspace or identity rejects that
+  launch without revoking the grant. Child native writes are checked against the
+  propagated approved scope plus existing role/root rules; deployment targets stay
+  parent-only. Shell and Python execution is not a file sandbox. Git commands
+  require execute authorization when that guard applies.
+- Stop and revocation are separate: settlement, stopping the run, and session
+  transitions keep the grant. `complete` only closes the whole plan/task family
+  when no associated execution is active, pending, or unconfirmed; a finished
+  subtask never completes it. Unrelated roles, other grant families and their
+  pending launches do not block it, and a family revoke closes every approved
+  revision and fences its pending amendment. Use the model-only
+  `agent_authorization({action, kind, workId})` tool to close the whole work once
+  the accepted task is done; it can only status/complete/revoke, never approve or
+  widen, opens no window, and is unavailable to children. `revoke` stops only
+  that family's jobs through the existing control/interrupt/abort proof path,
+  reporting unverified stops as unconfirmed. Do not claim rollback.
 - Give every delegate a specific question, approved scope, constraints, expected
   evidence, and stopping condition. Choose the fixed startup tool from whether
   the task is ordinary or bound and single or one-to-two read-only parallel; do
@@ -208,22 +247,25 @@ does not need to load `delegated-delivery` merely to use that workflow.
 - Start the two reviewers in parallel when the budget calls for two. Wait for both,
   then deduplicate and adjudicate findings once before remediation.
 - Ask reviewers to use `bounded-code-review` with an explicit review mode.
-- In persistent TUI/RPC sessions, omit `waitSeconds` and issue one standalone
-  `wait` or `wait_many` call when independent work is finished. A successful
-  registration parks inference; runtime UI updates do not wake the model.
-  Completion/failure, approval, changed receipts, or inactivity wake it with
-  bounded evidence. Use one `wait_many` for two jobs; mixed tool batches do not
-  register background observation. All-terminal selections return immediately.
-- Explicit finite nonnegative `waitSeconds`, including 0, retain bounded waits;
-  JSON/print one-shot sessions use that fallback when omitted. Inactivity defaults
-  to 600 seconds and `stallSeconds: 0` disables it. Do not poll or read running
-  results merely to narrate progress. UI status is the progress channel.
-- User input, a later model turn, or `/agent-wait cancel` supersedes observation
-  without stopping the child. `/agent-wait status` shows the observation. Eligible
-  current-branch registrations recover after reload, tree navigation, and forks;
-  cancelled or consumed registrations do not. Unchanged reported events do not
-  self-wake. Completed output is delivered once per active branch; use explicit
-  `result` with `view=full` for diagnostics, truncated results, or deliberate rereads.
+- In persistent TUI/RPC sessions, omit `waitSeconds` and issue `wait` or
+  `wait_many` when independent work is finished. The original tool call remains
+  pending and the parent stays busy while runtime UI updates report child state;
+  no update wakes a new model turn. Completion/failure, approval, changed
+  receipts, or inactivity return bounded evidence through that same call. Use
+  one `wait_many` for two observations; all-terminal selections return immediately.
+- Explicit finite nonnegative `waitSeconds` below 300 seconds, including 0 and
+  fractions, use a 300-second diagnostic observation deadline; values at or above
+  300 are preserved. JSON/print one-shot sessions use that fallback when omitted.
+  Inactivity defaults to 600 seconds and `stallSeconds: 0` disables it. A diagnostic
+  deadline does not complete a parent task that still owns children. Do not poll or
+  read running results merely to narrate progress.
+- `/agent-wait status` reads the current parent task. `/agent-wait cancel` explicitly
+  stops that task and cascades to all of its owned pending and committed children,
+  not only jobs selected by a wait call. Session switch, fork, reload and normal exit
+  drain owned work first; unconfirmed process groups retain protection. Old detached
+  wait registrations are historical only. Completed output remains deduplicated per
+  active branch; use explicit `result` with `view=full` for diagnostics, truncated
+  results, or deliberate rereads.
 - Do not ask a delegate to invoke another agent.
 
 ## Review And Remediation

@@ -144,6 +144,35 @@ export interface ContinuationProvenance {
   historySha256: string;
 }
 
+export interface ParentTaskOwner {
+  version: 1;
+  parentTaskId: string;
+  parentPid: number;
+  parentStartToken: string;
+  sessionId: string;
+  branchId: string;
+}
+
+export interface PlanGrant {
+  version: 2;
+  storeDir: string;
+  key: string;
+  familyKey: string;
+  decisionId: string;
+  digest: string;
+  kind: "plan" | "light";
+  workId: string;
+  scopeRevision: string;
+  projectRoot: string;
+  /** Actual authorization location; a project-mode job can run in a linked worktree. */
+  workspace: "project" | "worktree";
+  sourceRoot: string;
+  writableRoot: string;
+  gitCommonDir: string | null;
+  writeScopes: Array<{ path: string; type: "file" | "directory" }>;
+  workspacePolicy: Array<"project" | "worktree">;
+}
+
 export interface SubagentJobRecord {
   version: 1;
   id: string;
@@ -170,6 +199,7 @@ export interface SubagentJobRecord {
   workspace?: WorkspaceRecord;
   leases?: LeaseReference[];
   goalBinding?: GoalBinding;
+  planGrant?: PlanGrant;
   continuation?: ContinuationProvenance;
   interruptCapability?: 1;
   transport?: "rpc" | "json";

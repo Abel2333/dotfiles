@@ -23,7 +23,8 @@ export function deliveredWaitWakeFingerprints(entries) {
 export function deliveredCompletedJobIds(entries) {
   const delivered = new Set();
   for (const entry of Array.isArray(entries) ? entries : []) {
-    if (entry?.type === "custom_message" && entry?.customType === WAIT_WAKE_CUSTOM_TYPE) {
+    if (entry?.type === "custom_message" &&
+        [WAIT_WAKE_CUSTOM_TYPE, "multi-agent-parent-task"].includes(entry?.customType)) {
       for (const jobId of entry?.details?.deliveredCompletedJobIds ?? []) {
         if (typeof jobId === "string" && jobId) delivered.add(jobId);
       }

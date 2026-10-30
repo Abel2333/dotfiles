@@ -384,6 +384,7 @@ export default function() {}
   );
 
   assert.deepEqual(result.toolNames, [
+    "agent_authorization",
     "agent_goal",
     "agent_goal_abandon",
     "agent_goal_complete",
@@ -391,6 +392,8 @@ export default function() {}
     "agent_goal_record",
     "agent_goal_revise",
     "agent_goal_set",
+    "agent_plan_authorize",
+    "agent_task_authorize",
     "subagent",
     "subagent_followup",
     "subagent_followup_bound",

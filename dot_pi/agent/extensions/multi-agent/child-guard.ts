@@ -18,6 +18,7 @@ import {
 } from "./startup-contract.mjs";
 import { assertAdmission } from "./control.mjs";
 import { managedBashOperations } from "./execution.mjs";
+import { checkPlanGrantNativeWrite, readPlanGrantContext } from "./plan-execution.mjs";
 import type { AgentName, WorkspaceMode } from "./types";
 
 const READ_ONLY_COMMANDS = new Set([
@@ -428,6 +429,19 @@ export default function childGuard(pi: ExtensionAPI) {
     role,
     mode,
   );
+  const grantContextPath = process.env.PI_PLAN_GRANT_CONTEXT_PATH;
+  const grantStoreDir = process.env.PI_PLAN_GRANT_STORE_DIR;
+  const grantContext = readPlanGrantContext(grantContextPath, runtimeRoot, {
+    jobId: process.env.PI_MULTI_AGENT_JOB_ID ?? "",
+    role,
+    mode,
+    sourceRoot: process.env.PI_MULTI_AGENT_SOURCE_ROOT ?? "",
+    writableRoot: writableRoot ?? "",
+  });
+  // A present grant environment always enforces plan scope: an unreadable or
+  // mismatched frozen context blocks native writes instead of silently
+  // degrading to role/root checks alone.
+  const planGrantExpected = Boolean(grantContextPath || grantStoreDir);
 
   // Normal reminders are request-local; defensively discard any historical copies.
   if (process.env.PI_MULTI_AGENT_FOLLOWUP === "1") {
@@ -545,6 +559,18 @@ export default function childGuard(pi: ExtensionAPI) {
         goalContext && goalContextPath ? [goalContextPath] : [],
       );
       if (reason) return { block: true, reason };
+      if (planGrantExpected) {
+        if (!grantContext) {
+          return { block: true, reason: "Plan authorization context is unavailable" };
+        }
+        const target = await canonicalTarget(ctx.cwd, writePath);
+        const deny = await checkPlanGrantNativeWrite({
+          context: grantContext,
+          target,
+          tool: isToolCallEventType("edit", event) ? "edit" : "write",
+        });
+        if (deny) return { block: true, reason: deny };
+      }
       return;
     }
 

@@ -197,6 +197,22 @@ async function recoverStaleLease(filePath, observed, canRecover) {
   }
 }
 
+/**
+ * Read one lease record synchronously for controller reuse decisions.
+ *
+ * @param {string} filePath Lease file path.
+ * @returns {object | undefined} The stored record, or undefined when absent.
+ * @throws {Error} If the record exists but cannot be parsed.
+ */
+export function readLeaseRecord(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (error) {
+    if (error?.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 export async function acquireLease(filePath, options) {
   const ownerStartToken = procStartToken(process.pid);
   if (!ownerStartToken) {
