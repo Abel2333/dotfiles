@@ -3,6 +3,56 @@ const LIB_DIR = ($nu.default-config-dir | path join "lib")
 use $"($LIB_DIR)/fs.nu"
 use $"($LIB_DIR)/system.nu"
 
+# Generate a Bash-compatible curl command without sending a request.
+# Headers must have string values. A non-null --json value is serialized as JSON;
+# omitted/null --json sends no body. Serialization and invalid-header errors propagate.
+# Content-Type defaults to application/json only when a JSON body is present.
+# Header values, including credentials, are included verbatim in the output.
+#
+# Examples:
+#   > to-curl https://example.com/api
+#   > to-curl https://example.com/api -H {Accept: "application/json"}
+#   > to-curl https://example.com/api -X POST --json {title: "copper"}
+export def to-curl [
+    url: string # Complete request URL, including any query parameters.
+    --method(-X): string = "GET" # HTTP method; independent of the body.
+    --headers(-H): record = {} # Request headers with string values.
+    --json: any # JSON body; null means no body.
+]: nothing -> string {
+    # Bash single-quoted arguments need to close and reopen around apostrophes.
+    let bash_quote = {|text|
+        "'" + ($text | str replace --all "'" "'\\''") + "'"
+    }
+
+    if ($headers | values | any {|value| ($value | describe) != "string" }) {
+        error make {msg: "Headers must have a string value for each name"}
+    }
+    let header_args = ($headers | transpose name value | each {|header|
+        $"--header (do $bash_quote $'($header.name): ($header.value)')"
+    })
+    let has_content_type = ($headers | columns | any {|name|
+        ($name | str downcase) == "content-type"
+    })
+    let json_args = if $json != null {
+        let body = ($json | to json --raw)
+        let content_type = if $has_content_type { [] } else {
+            ["--header 'Content-Type: application/json'"]
+        }
+        $content_type | append $"--data-raw (do $bash_quote $body)"
+    } else {
+        []
+    }
+
+    [
+        "curl"
+        $"--request (do $bash_quote ($method | str upcase))"
+        $"--url (do $bash_quote $url)"
+    ]
+    | append $header_args
+    | append $json_args
+    | str join " \\\n  "
+}
+
 # Create a directory and enter it immediately.
 #
 # Examples:

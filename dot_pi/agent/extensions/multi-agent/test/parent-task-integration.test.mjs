@@ -318,7 +318,7 @@ test("installed Pi keeps a parent busy through a plain final answer and continue
   const dir = await run.jobDir("Child A");
   const id = run.jobId(dir);
   assert.equal(waitingEvent.widgetKey, "parent-task", JSON.stringify(waitingEvent));
-  assert.match(waitingEvent.widgetLines[0], /^Parent task running/);
+  assert.match(waitingEvent.widgetLines[0], /^Agents\s+1 active/);
   assert.equal((await run.command("get_state")).isStreaming, true);
   assert.equal(run.count().calls, 2, "the plain final answer did not settle the run");
 
@@ -896,5 +896,33 @@ test("index wiring never wakes an idle model from a legacy detached wait registr
   assert.equal(h.sent.length, 0, "a legacy registration must not wake the model");
   assert.deepEqual(h.manager.getBranch().filter((entry) => entry.customType === "multi-agent-wait-wake" || (entry.type === "custom" && entry.customType === "multi-agent-wait")), []);
   assert.deepEqual(h.interrupts, []);
+  `);
+});
+
+test("live TUI widget filters completed siblings and fits narrow Chinese terminal widths", async (t) => {
+  runWiringDriver(t, `
+  const { visibleWidth } = await import("@earendil-works/pi-tui");
+  const h = harness();
+  const first = await h.callTool("subagent_start", { agent: "scout", task: "Done", summary: "Completed sibling", model: "test/model" });
+  const second = await h.callTool("subagent_start", { agent: "scout", task: "Current", summary: "核验中文标题与窄终端展示".repeat(8), model: "test/model" });
+  h.snapshots.get(first.details.jobs[0].job.id).job.state = "completed";
+  h.ctx.mode = "tui";
+  await h.invoke("agent_settled", { aborted: false });
+  const widget = h.ui.widgets.at(-1);
+  assert.equal(typeof widget.lines, "function");
+  assert.deepEqual(widget.placement, { placement: "aboveEditor" });
+  const theme = { fg: (_name, text) => text, bold: text => text };
+  const component = widget.lines(undefined, theme);
+  for (const width of [1, 8, 24, 40, 80]) {
+    const lines = component.render(width);
+    assert(lines.every(line => visibleWidth(line) <= width), JSON.stringify({ width, lines }));
+    assert(!lines.join(" ").includes("Completed sibling"));
+  }
+  assert.match(component.render(100)[0], /1 active/);
+  assert.ok(!h.ui.status.at(-1).text.includes("children="));
+  h.snapshots.get(second.details.jobs[0].job.id).job.state = "completed";
+  await h.invoke("agent_settled", { aborted: false });
+  assert.equal(h.ui.widgets.at(-1).lines, undefined);
+  assert.equal(h.ui.status.at(-1).text, undefined);
   `);
 });

@@ -9,7 +9,7 @@ import {
   getAgentDir,
   getMarkdownTheme,
 } from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
+import { Container, Markdown, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { ApprovalRequest } from "../security/approval";
 import { writeLog } from "../security/logger";
@@ -1781,7 +1781,20 @@ export function createMultiAgent(
     ((jobIds: string[]) => Promise.all(jobIds.map((id) => getJobSnapshot(id))));
   // Detached wait observation is retired. Persisted wake registrations remain
   // historical receipts that never manufacture a fresh model turn.
-  const parentTaskView = new ParentTaskView();
+  const parentTaskView = new ParentTaskView({
+    createWidget: (lines: string[]) => (_tui: unknown, theme: any) => ({
+      render(width: number) {
+        return lines.map((line, index) => {
+          const styled = index === 0 ? theme.fg("accent", theme.bold(line))
+            : /unconfirmed|needs approval|status unknown/.test(line) ? theme.fg("warning", line)
+            : line.startsWith("  +") ? theme.fg("dim", line)
+            : theme.fg("dim", line.slice(0, 15)) + line.slice(15);
+          return truncateToWidth(styled, Math.max(0, width));
+        });
+      },
+      invalidate() {},
+    }),
+  });
   const goalStore = new BranchGoalStore({
     getBranch: () => goalSessionManager?.getBranch() ?? [],
     getSessionId: () => goalSessionManager?.getSessionId?.() ?? "",

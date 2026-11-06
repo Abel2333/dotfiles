@@ -161,7 +161,11 @@ export class ParentTaskCoordinator {
   /** Combine fresh selected snapshots with the last known snapshots of other owned children. */
   mergeSnapshots(snapshots, task = this.current) {
     const merged = new Map(this.cachedSnapshots(task).map(snapshot => [snapshot.job.id, snapshot]));
-    for (const snapshot of snapshots ?? []) merged.set(snapshot.job.id, snapshot);
+    for (const snapshot of snapshots ?? []) {
+      merged.set(snapshot.job.id, snapshot);
+      const entry = task?.jobs.get(snapshot.job.id);
+      if (entry) entry.snapshot = snapshot;
+    }
     return [...merged.values()];
   }
 
@@ -319,6 +323,40 @@ export function formatParentTaskFinal(task, result) {
   return `Parent task ${result.state}; owned children=${children}; reason=${boundedText(result.reason ?? "stop", 120)}.`;
 }
 
+function cleanLabel(value, limit) {
+  return boundedText(String(value ?? "").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x1f\x7f-\x9f]/g, " "), limit);
+}
+
+/** Project owned snapshots into a compact live-only panel; never remove task history.
+ * Fresh supplied snapshots override cached entries. Missing snapshots stay visible.
+ * Returns undefined when no live or pending work remains, including before parent settlement.
+ */
+export function parentTaskLivePanel(task, snapshots = []) {
+  if (!task) return undefined;
+  const known = new Map([...task.jobs.values()].map(entry => [entry.id, entry.snapshot ?? {
+    job: { id: entry.id, agent: entry.role, summary: entry.summary, state: "unknown" },
+  }]));
+  for (const snapshot of snapshots) known.set(snapshot.job.id, snapshot);
+  const rows = [...known.values()].filter(isExecutionActive).map(snapshot => {
+    const uncertain = snapshot.interruption?.state === "unconfirmed" || (terminal(snapshot) && isExecutionActive(snapshot));
+    const approval = Boolean(snapshot.pendingApprovals?.length);
+    const stopping = snapshot.interruption?.state === "requested" || snapshot.job.state === "aborting";
+    const state = uncertain ? (snapshot.interruption?.state === "unconfirmed" ? "stop unconfirmed" : "execution unconfirmed")
+      : approval ? "needs approval" : stopping ? "stopping"
+      : snapshot.job.state === "unknown" ? "status unknown" : cleanLabel(snapshot.job.state, 24);
+    const tool = snapshot.live?.currentTool?.name ? String(snapshot.live.currentTool.name).replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 30) : "";
+    return { role: cleanLabel(snapshot.job.agent ?? "agent", 12), title: cleanLabel(snapshot.job.summary ?? snapshot.job.id, 100),
+      state, tool: uncertain || stopping || approval ? "" : tool, priority: uncertain ? 0 : approval ? 1 : snapshot.job.state === "unknown" ? 2 : 3 };
+  }).sort((a, b) => a.priority - b.priority);
+  const pending = task.pending.size;
+  if (!rows.length && !pending) return undefined;
+  const counts = [rows.length ? `${rows.length} active` : "", pending ? `${pending} starting` : ""].filter(Boolean).join(" · ");
+  const lines = [`Agents  ${counts}`];
+  for (const row of rows.slice(0, 4)) lines.push(`  ${row.role.padEnd(12)} ${row.state.padEnd(12)} ${row.title}${row.tool ? ` · ${row.tool}` : ""}`);
+  if (rows.length > 4) lines.push(`  +${rows.length - 4} more active`);
+  return { lines, status: `agents ${rows.length}${pending ? ` +${pending} starting` : ""}` };
+}
+
 export const PARENT_TASK_UI_KEY = "parent-task";
 
 /**
@@ -331,20 +369,21 @@ export const PARENT_TASK_UI_KEY = "parent-task";
 export class ParentTaskView {
   constructor(options = {}) {
     this.key = options.key ?? PARENT_TASK_UI_KEY;
+    this.createWidget = options.createWidget;
   }
 
   /** Publish bounded live status for the current task and its owned children. */
   update(ctx, task, snapshots) {
     const ui = ctx?.ui;
     if (!ui) return;
-    const text = formatParentTaskStatus(task, snapshots);
-    if (!text) {
+    const panel = parentTaskLivePanel(task, snapshots);
+    if (!panel) {
       this.clear(ctx);
       return;
     }
-    const lines = text.split("\n");
-    ui.setStatus?.(this.key, lines[0]);
-    ui.setWidget?.(this.key, lines, "aboveEditor");
+    ui.setStatus?.(this.key, panel.status);
+    const widget = ctx.mode === "tui" && this.createWidget ? this.createWidget(panel.lines) : panel.lines;
+    ui.setWidget?.(this.key, widget, { placement: "aboveEditor" });
   }
 
   /** Clear both live keys; safe to call repeatedly and when nothing was published. */
@@ -369,7 +408,8 @@ export class ParentTaskView {
       const text = formatParentTaskWarning(task, result?.jobs ?? [], result?.unknownJobIds ?? []);
       const lines = text.split("\n");
       ctx?.ui?.setStatus?.(this.key, lines[0]);
-      ctx?.ui?.setWidget?.(this.key, lines, "aboveEditor");
+      const widget = ctx?.mode === "tui" && this.createWidget ? this.createWidget(lines) : lines;
+      ctx?.ui?.setWidget?.(this.key, widget, { placement: "aboveEditor" });
       ctx?.ui?.notify?.(`${lines[0]} (${boundedText(lines[1], 200)})`, "warning");
       return lines[0];
     }

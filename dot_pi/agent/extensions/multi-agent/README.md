@@ -159,10 +159,15 @@ remains governed by the existing role and workspace contract and is explicitly
 not a file sandbox.
 
 Known orchestration and goal tools route to their own validators in strict mode;
-verified `memory_search` and `exa_search` remain read-only, while `memory_save`
-remains available through the memory extension's own content and safety
-validation without a project file/execute grant. Project writer/reviewer
-conflicts do not block that separate memory store. Unknown tools remain effects.
+verified `memory_search`, `memory_inventory` and `exa_search` remain read-only.
+`memory_save` and `memory_reconcile` route to the memory extension's own content,
+scope and concurrency validators without a project file/execute grant.
+`memory_reconcile` additionally requires a parent-session `/memory-maintain`
+context and one trusted UI confirmation for the exact batch; child processes
+cannot inventory or reconcile the whole store. Active maintenance blocks ordinary
+memory saves from bypassing that confirmation. See [Memory maintenance](../memory/README.md).
+Project writer/reviewer conflicts do not block that separate memory store.
+Unknown tools remain effects.
 Independent security approvals, Git, secret, destructive-operation, and
 external-side-effect rules still apply.
 
@@ -170,6 +175,26 @@ Prefer substantial execution delegation when context size, attention, model fit,
 speed make it valuable. Keep validated read-only inspection, adjudication, final
 acceptance, and small clearly authorized direct fixes in the parent. In persistent
 TUI/RPC sessions, wait for one meaningful event rather than polling.
+
+## Live Child Status
+
+The editor-adjacent panel shows only unfinished children and pending launches.
+Confirmed completed, failed, aborted and orphaned jobs remain in retained history,
+but do not occupy live rows or contribute to the active count. The panel clears
+as soon as its next update contains no live or pending work, even while the parent
+continues processing the results.
+
+The panel uses a compact `Agents` heading, at most four active rows and an overflow
+count. Approval requests and uncertain execution are prioritized. The footer uses
+a short `agents N` indicator instead of repeating the full panel heading. TUI rows
+use the current theme and terminal-column truncation, including Chinese titles;
+RPC clients receive the same bounded live rows as plain strings.
+
+A terminal job label without verified execution stop stays visible as
+`execution unconfirmed` or `stop unconfirmed`. Missing snapshots remain visible
+as unknown. These display changes do not release ownership, discard job history
+or change cancellation/approval rules. `/agent-wait status` and retained job
+results remain explicit diagnostics, including historical ownership totals.
 
 ## Cooperative Interruption
 

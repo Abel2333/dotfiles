@@ -21,11 +21,11 @@ const ORCHESTRATION_TOOL_NAMES = new Set([
 
 // Search tools remain read-only. Memory writes have a separate native-tool
 // route below, so permitting them does not grant arbitrary file or execution effects.
-const READ_ONLY_TOOL_NAMES = new Set(["memory_search", "exa_search"]);
+const READ_ONLY_TOOL_NAMES = new Set(["memory_search", "memory_inventory", "exa_search"]);
 
 // The memory extension validates content and owns its durable store, independent
 // of project workspace writers. Independent security handlers still run.
-const MEMORY_WRITE_TOOL_NAMES = new Set(["memory_save"]);
+const MEMORY_WRITE_TOOL_NAMES = new Set(["memory_save", "memory_reconcile"]);
 
 /** Successful exploration results before a single advisory in one user turn. */
 export const EXPLORATION_BUDGET_LIMIT = 4;
