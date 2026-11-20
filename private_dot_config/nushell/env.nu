@@ -7,6 +7,12 @@ const CACHE_DIR = $nu.cache-dir
 use $"($CONFIG_DIR)/lib/path.nu" prepend-paths
 use $"($CONFIG_DIR)/modules/platform/no-nix.nu" sanitize-nix-environment
 
+# Avoid slow Windows-mounted PATH searches before mise activation is loaded.
+let mise_shims = ($nu.home-dir | path join ".local" "share" "mise" "shims")
+if ($mise_shims | path exists) {
+    $env.PATH = ($env.PATH | prepend $mise_shims | uniq)
+}
+
 ##########
 #  Path  #
 ##########

@@ -33,74 +33,57 @@
       ]
     },
     "smm": {
-      "name": "SMM Codex",
+      "name": "SMM",
       "baseUrl": "http://newapi.dev.ai.smm.cn/v1",
-      "api": "openai-responses",
+      "api": "openai-completions",
       "apiKey": "$CODEX_API_KEY_SMM",
+      "compat": {
+        "supportsStore": false,
+        "supportsDeveloperRole": false,
+        "maxTokensField": "max_tokens"
+      },
       "models": [
         {
-          "id": "gpt-5.6-sol",
-          "name": "GPT-5.6 Sol (SMM)",
-          "api": "openai-completions",
+          "id": "deepseek-v4-flash",
+          "name": "DeepSeek V4 Flash (SMM)",
           "reasoning": true,
           "thinkingLevelMap": {
             "off": "none",
             "minimal": null,
             "low": "low",
-            "medium": "medium",
+            "medium": null,
             "high": "high",
-            "xhigh": "xhigh",
+            "xhigh": null,
             "max": "max"
           },
-          "input": ["text", "image"],
-          "contextWindow": 272000,
-          "maxTokens": 128000
+          "input": ["text"],
+          "contextWindow": 1000000,
+          "maxTokens": 384000,
+          "compat": {
+            "thinkingFormat": "deepseek",
+            "supportsReasoningEffort": true,
+            "requiresReasoningContentOnAssistantMessages": true
+          }
         },
         {
-          "id": "gpt-5.6-sol-chat",
-          "name": "GPT-5.6 Sol Chat (SMM)",
-          "api": "openai-completions"
-        },
-        {
-          "id": "gpt-5.5",
-          "name": "GPT-5.5 (SMM)",
-          "api": "openai-completions",
+          "id": "qwen3.7-plus",
+          "name": "Qwen3.7 Plus (SMM)",
           "reasoning": true,
           "thinkingLevelMap": {
             "off": "none",
             "minimal": null,
-            "low": "low",
-            "medium": "medium",
+            "low": null,
+            "medium": null,
             "high": "high",
-            "xhigh": "xhigh",
+            "xhigh": null,
             "max": null
           },
           "input": ["text", "image"],
-          "contextWindow": 272000,
-          "maxTokens": 128000
-        },
-        {
-          "id": "gpt-5.4",
-          "name": "GPT-5.4 (SMM)",
-          "reasoning": true,
-          "thinkingLevelMap": {
-            "minimal": null,
-            "low": "low",
-            "medium": "medium",
-            "high": "high",
-            "xhigh": "xhigh"
-          },
-          "input": [
-            "text",
-            "image"
-          ],
-          "contextWindow": 1048576,
-          "maxTokens": 128000,
-          "cost": {
-            "input": 3,
-            "output": 12,
-            "cacheRead": 1.5,
-            "cacheWrite": 3.75
+          "contextWindow": 1000000,
+          "maxTokens": 131072,
+          "compat": {
+            "thinkingFormat": "qwen",
+            "supportsReasoningEffort": false
           }
         }
       ]
@@ -547,6 +530,46 @@
           ],
           "thinkingLevelMap": {
             "off": "none",
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          }
+        },
+        {
+          "id": "gpt-6.2-astra",
+          "name": "GPT-6.2 Astra (NilCloud)",
+          "contextWindow": 1050000,
+          "maxTokens": 128000,
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          }
+        },
+        {
+          "id": "gpt-6.2-sol",
+          "name": "GPT-6.2 Sol (NilCloud)",
+          "contextWindow": 1050000,
+          "maxTokens": 128000,
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "thinkingLevelMap": {
+            "off": null,
             "minimal": null,
             "low": "low",
             "medium": "medium",

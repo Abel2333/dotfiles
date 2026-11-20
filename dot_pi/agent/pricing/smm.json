@@ -1,0 +1,97 @@
+{
+  "schemaVersion": 1,
+  "provider": "smm",
+  "currency": "CNY",
+  "tokenUnit": 1000000,
+  "purpose": "Local fee estimates only. Pi does not load this file for native cost accounting.",
+  "source": {
+    "pricingUrl": "http://newapi.dev.ai.smm.cn/api/pricing",
+    "currencySettingsUrl": "http://newapi.dev.ai.smm.cn/api/status",
+    "verifiedOn": "2026-11-19",
+    "pricingVersion": "a42d372ccf0b5dd13ecf71203521f9d2",
+    "usdToCny": 6.8,
+    "group": "default",
+    "groupMultiplier": 1
+  },
+  "models": {
+    "deepseek-v4-flash": {
+      "sourceBillingExpression": "weekday(\"Asia/Shanghai\") >= 1 && weekday(\"Asia/Shanghai\") <= 5 && ((hour(\"Asia/Shanghai\") >= 9 && hour(\"Asia/Shanghai\") < 12) || (hour(\"Asia/Shanghai\") >= 14 && hour(\"Asia/Shanghai\") < 18)) && !((now() + duration(\"8h\")).Year() == 2026 && ((month(\"Asia/Shanghai\") == 1 && day(\"Asia/Shanghai\") >= 1 && day(\"Asia/Shanghai\") <= 3) || (month(\"Asia/Shanghai\") == 2 && day(\"Asia/Shanghai\") >= 15 && day(\"Asia/Shanghai\") <= 23) || (month(\"Asia/Shanghai\") == 4 && day(\"Asia/Shanghai\") >= 4 && day(\"Asia/Shanghai\") <= 6) || (month(\"Asia/Shanghai\") == 5 && day(\"Asia/Shanghai\") >= 1 && day(\"Asia/Shanghai\") <= 5) || (month(\"Asia/Shanghai\") == 6 && day(\"Asia/Shanghai\") >= 19 && day(\"Asia/Shanghai\") <= 21) || (month(\"Asia/Shanghai\") == 9 && day(\"Asia/Shanghai\") >= 25 && day(\"Asia/Shanghai\") <= 27) || (month(\"Asia/Shanghai\") == 10 && day(\"Asia/Shanghai\") >= 1 && day(\"Asia/Shanghai\") <= 7))) ? tier(\"peak\", p * 0.2941176470588235 + c * 1.176470588235294 + cr * 0.005882352941176471) : tier(\"off_peak\", p * 0.1470588235294118 + c * 0.5882352941176471 + cr * 0.002941176470588235)",
+      "timezone": "Asia/Shanghai",
+      "billingTimestamp": "request_end",
+      "weekdayNumbering": "Sunday=0, Saturday=6",
+      "peakWeekdays": [1, 2, 3, 4, 5],
+      "peakPeriods": [
+        {
+          "start": "09:00",
+          "end": "12:00"
+        },
+        {
+          "start": "14:00",
+          "end": "18:00"
+        }
+      ],
+      "peakPeriodEndInclusive": false,
+      "offPeakDateRanges": [
+        {
+          "start": "2026-01-01",
+          "end": "2026-01-03"
+        },
+        {
+          "start": "2026-02-15",
+          "end": "2026-02-23"
+        },
+        {
+          "start": "2026-04-04",
+          "end": "2026-04-06"
+        },
+        {
+          "start": "2026-05-01",
+          "end": "2026-05-05"
+        },
+        {
+          "start": "2026-06-19",
+          "end": "2026-06-21"
+        },
+        {
+          "start": "2026-09-25",
+          "end": "2026-09-27"
+        },
+        {
+          "start": "2026-10-01",
+          "end": "2026-10-07"
+        }
+      ],
+      "dateRangeEndInclusive": true,
+      "ratesPerMillionTokens": {
+        "peak": {
+          "input": 2,
+          "output": 8,
+          "cacheRead": 0.04
+        },
+        "off_peak": {
+          "input": 1,
+          "output": 4,
+          "cacheRead": 0.02
+        }
+      },
+      "tokenAccounting": {
+        "inputTokens": "max(totalPromptTokens - cacheReadTokens, 0)",
+        "outputTokens": "Billed completion tokens, including reasoning when included in upstream completion usage.",
+        "cacheReadTokens": "Prompt tokens served from cache; do not count them again as ordinary input."
+      },
+      "formula": "(inputTokens * rates.input + outputTokens * rates.output + cacheReadTokens * rates.cacheRead) / tokenUnit * groupMultiplier",
+      "notes": [
+        "Only applies to smm/deepseek-v4-flash, not Qwen or SMM TokenHub.",
+        "Saturday and Sunday remain off-peak, even on official makeup workdays.",
+        "Holiday exclusions only cover the listed 2026 dates. Future years require a manual update.",
+        "A request crossing a pricing boundary uses the tier at request-end settlement."
+      ]
+    }
+  },
+  "notes": [
+    "This is a manual snapshot, not a live price feed or an actual account bill.",
+    "The USD-to-CNY conversion uses the platform-configured fixed rate, not a live FX quote.",
+    "The public default group multiplier is 1. Account-specific multipliers and quota rounding may change actual charges.",
+    "Pi's native USD price configuration and cost display are unchanged."
+  ]
+}
