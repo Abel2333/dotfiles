@@ -2,6 +2,7 @@ import { Type } from "typebox";
 import { randomUUID } from "node:crypto";
 import {
   applyBatch,
+  activeMemoryFilter,
   prepareBatch,
   recordView,
   candidateToken,
@@ -78,17 +79,12 @@ export function registerMaintenance(pi: any, dependencies: any) {
     return active;
   };
   const rangeRows = (range: any) => {
-    const where =
-      range.mode === "all"
-        ? "status='active'"
-        : range.mode === "global"
-          ? "status='active' AND scope IN ('user','env')"
-          : "status='active' AND (scope IN ('user','env') OR (scope='project' AND project_key=?))";
+    const { where, params } = activeMemoryFilter(range);
     return openDb()
       .prepare(
         `SELECT * FROM memories WHERE ${where} ORDER BY scope,IFNULL(project_key,''),id`,
       )
-      .all(...(range.mode === "current" ? [range.projectKey] : []));
+      .all(...params);
   };
   const previewPage = (ticket: any, offset: number) => {
     if (

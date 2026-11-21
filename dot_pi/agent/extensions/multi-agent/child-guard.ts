@@ -3,6 +3,7 @@ import * as path from "node:path";
 import {
   isToolCallEventType,
   createBashToolDefinition,
+  getAgentDir,
   getShellConfig,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
@@ -17,6 +18,7 @@ import {
   CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES,
 } from "./startup-contract.mjs";
 import { assertAdmission } from "./control.mjs";
+import { captureExaMcpAdmission, EXA_MCP_TOOL_NAMES, roleCanUseExaMcp } from "./exa-mcp.mjs";
 import { managedBashOperations } from "./execution.mjs";
 import { checkPlanGrantNativeWrite, readPlanGrantContext } from "./plan-execution.mjs";
 import type { AgentName, WorkspaceMode } from "./types";
@@ -530,6 +532,13 @@ export default function childGuard(pi: ExtensionAPI) {
     (role === "feasibility" && mode !== "research") ||
     (role === "implementer" && mode === "project");
   const readOnly = !writable;
+  let admitExaMcp: ReturnType<typeof captureExaMcpAdmission> | undefined;
+  if (roleCanUseExaMcp(role)) {
+    pi.on("session_start", (_event, ctx) => {
+      admitExaMcp = captureExaMcpAdmission(pi, getAgentDir(), ctx);
+    });
+    pi.on("session_shutdown", () => { admitExaMcp = undefined; });
+  }
 
   pi.on("tool_call", async (event, ctx) => {
     if (controlDir) {
@@ -542,6 +551,12 @@ export default function childGuard(pi: ExtensionAPI) {
         block: true,
         reason: `${role} cannot manage subagents or branch goals`,
       };
+    }
+    if (typeof toolName === "string" && EXA_MCP_TOOL_NAMES.includes(toolName)) {
+      if (!admitExaMcp?.(toolName, ctx)) {
+        return { block: true, reason: "This job requires the approved Exa MCP connection and role." };
+      }
+      return;
     }
     const writePath = isToolCallEventType("write", event)
       ? event.input.path

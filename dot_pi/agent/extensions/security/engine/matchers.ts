@@ -8,7 +8,7 @@
  *   { glob: ["**" + "/.env"], not: { suffix: ".example" } }
  *
  * Keywords: equals, contains, prefix, suffix, glob, domain, re.
- * Unknown keywords never match (fail closed for typos in the rules file).
+ * Rule loading rejects unknown keywords before matching.
  */
 
 /** Compile-and-cache RegExp for `re` matchers (patterns come from the user's own rules file). */

@@ -118,20 +118,10 @@ Legacy extractor configuration and `/memory-model` are retained for compatibilit
 there is no automatic background extraction pipeline in this extension. The
 maintenance command uses the current model regardless of that legacy setting.
 
-## Validation
+## Check the installation
 
-From the managed source root, with Node supporting `node:sqlite` and TypeScript
-stripping and the existing Pi installation on PATH:
-
-```nu
-node --test dot_pi/agent/extensions/memory/test/*.test.mjs
-node --test dot_pi/agent/extensions/multi-agent/test/parent-guard.test.mjs dot_pi/agent/extensions/multi-agent/test/memory-tools.test.mjs
-node --test dot_pi/agent/extensions/multi-agent/test/task-authorization-integration.test.mjs dot_pi/agent/extensions/multi-agent/test/plan-authorization-integration.test.mjs
-```
-
-Tests create isolated temporary stores, use a fixed clock and do not call a live
-model or modify the real memory database. The loader test uses the installed Pi
-loader and schemas with a simulated RPC confirmation; it does not claim that a
-human clicked a real TUI/RPC dialog. `createMemoryExtension` exposes internal
-store/clock/environment injection for these tests; the production default export
-always uses the normal local store and process environment.
+After deployment, use `/reload` in Pi and run `/memory-status` to see the store
+location and recall settings. Use `memory_search` to look up a relevant topic
+and `memory_inventory` to inspect global and current-project records. Follow
+[Maintain memories](#maintain-memories) when a batch change needs review and
+confirmation.

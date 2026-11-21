@@ -49,11 +49,62 @@ export interface RulesConfig {
 
 export class RulesConfigError extends Error {}
 
+const BASH_FIELDS = [
+	"name", "cmd", "subcmd", "any", "all", "args_re", "args_glob",
+	"redirect_glob", "path_outside", "pipe_to", "decision", "reason",
+];
+const TOOL_FIELDS = ["name", "tool", "where", "decision", "reason"];
+const STRING_MATCHERS = ["contains", "prefix", "suffix", "glob", "domain", "re"];
+
+function isTable(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== "object" || value === null) return false;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
+}
+
+function assertKnownFields(value: Record<string, unknown>, fields: string[], label: string): void {
+	for (const key of Object.keys(value)) {
+		if (!fields.includes(key)) throw new RulesConfigError(`${label}: unknown field "${key}"`);
+	}
+}
+
 function asStringArray(value: unknown, field: string, ruleLabel: string): string[] | undefined {
 	if (value === undefined) return undefined;
 	if (typeof value === "string") return [value];
 	if (Array.isArray(value) && value.every((v) => typeof v === "string")) return value as string[];
 	throw new RulesConfigError(`${ruleLabel}: field "${field}" must be a string or array of strings`);
+}
+
+function validateRegexes(patterns: string[] | undefined, field: string, label: string): void {
+	for (const [i, pattern] of (patterns ?? []).entries()) {
+		try {
+			new RegExp(pattern);
+		} catch {
+			throw new RulesConfigError(`${label}: field "${field}[${i}]" must be a valid regular expression`);
+		}
+	}
+}
+
+function validateMatcher(value: unknown, field: string, label: string): void {
+	if (!isTable(value) || Object.keys(value).length === 0) {
+		throw new RulesConfigError(`${label}: field "${field}" must be a nonempty matcher table`);
+	}
+	for (const [keyword, spec] of Object.entries(value)) {
+		const operand = `${field}.${keyword}`;
+		if (keyword === "not") {
+			validateMatcher(spec, operand, label);
+		} else if (keyword === "equals") {
+			const values = Array.isArray(spec) ? spec : [spec];
+			if (!values.every(item => ["string", "number", "boolean", "bigint"].includes(typeof item))) {
+				throw new RulesConfigError(`${label}: field "${operand}" must be a scalar or array of scalars`);
+			}
+		} else if (STRING_MATCHERS.includes(keyword)) {
+			const patterns = asStringArray(spec, operand, label);
+			if (keyword === "re") validateRegexes(patterns, operand, label);
+		} else {
+			throw new RulesConfigError(`${label}: unknown matcher field "${operand}"`);
+		}
+	}
 }
 
 /** Normalize any/all condition groups: elements may be strings or string arrays. */
@@ -81,22 +132,28 @@ function asReason(value: unknown, ruleLabel: string): string {
 }
 
 function ruleLabel(kind: string, index: number, name: unknown): string {
-	return typeof name === "string" && name ? `${kind} rule "${name}"` : `${kind} rule #${index}`;
+	if (name !== undefined && typeof name !== "string") {
+		throw new RulesConfigError(`${kind} rule #${index}: field "name" must be a string`);
+	}
+	return name ? `${kind} rule "${name}"` : `${kind} rule #${index}`;
 }
 
 function parseBashRule(raw: unknown, index: number): BashRule {
-	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+	if (!isTable(raw)) {
 		throw new RulesConfigError(`bash rule #${index}: must be a table`);
 	}
-	const r = raw as Record<string, unknown>;
+	const r = raw;
 	const label = ruleLabel("bash", index, r.name);
+	assertKnownFields(r, BASH_FIELDS, label);
+	const argsRe = asStringArray(r.args_re, "args_re", label);
+	validateRegexes(argsRe, "args_re", label);
 	return {
 		name: typeof r.name === "string" ? r.name : `bash#${index}`,
 		cmd: asStringArray(r.cmd, "cmd", label),
 		subcmd: asStringArray(r.subcmd, "subcmd", label),
 		any: asCondGroups(r.any, "any", label),
 		all: asCondGroups(r.all, "all", label),
-		argsRe: asStringArray(r.args_re, "args_re", label),
+		argsRe,
 		argsGlob: asStringArray(r.args_glob, "args_glob", label),
 		redirectGlob: asStringArray(r.redirect_glob, "redirect_glob", label),
 		pathOutside: asStringArray(r.path_outside, "path_outside", label),
@@ -107,20 +164,25 @@ function parseBashRule(raw: unknown, index: number): BashRule {
 }
 
 function parseToolRule(raw: unknown, index: number): ToolRule {
-	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+	if (!isTable(raw)) {
 		throw new RulesConfigError(`tool rule #${index}: must be a table`);
 	}
-	const r = raw as Record<string, unknown>;
+	const r = raw;
 	const label = ruleLabel("tool", index, r.name);
-	if (r.where !== undefined && (r.where === null || typeof r.where !== "object" || Array.isArray(r.where))) {
-		throw new RulesConfigError(`${label}: "where" must be a table`);
+	assertKnownFields(r, TOOL_FIELDS, label);
+	const { where } = r;
+	if (where !== undefined) {
+		if (!isTable(where)) throw new RulesConfigError(`${label}: field "where" must be a table`);
+		for (const [field, matcher] of Object.entries(where)) {
+			validateMatcher(matcher, `where.${field}`, label);
+		}
 	}
 	const tool = asStringArray(r.tool, "tool", label);
 	if (!tool) throw new RulesConfigError(`${label}: field "tool" is required`);
 	return {
 		name: typeof r.name === "string" ? r.name : `tool#${index}`,
 		tool,
-		where: r.where as Record<string, unknown> | undefined,
+		where,
 		decision: asDecision(r.decision, label),
 		reason: asReason(r.reason, label),
 	};
@@ -134,12 +196,12 @@ export function parseRules(text: string): RulesConfig {
 	} catch (err) {
 		throw new RulesConfigError(`TOML parse error: ${err instanceof Error ? err.message : String(err)}`);
 	}
-	if (doc === null || typeof doc !== "object" || Array.isArray(doc)) {
+	if (!isTable(doc)) {
 		throw new RulesConfigError("rules file must be a TOML document");
 	}
-	const root = doc as Record<string, unknown>;
-	const bash = root.bash === undefined ? [] : root.bash;
-	const tool = root.tool === undefined ? [] : root.tool;
+	assertKnownFields(doc, ["bash", "tool"], "rules file");
+	const bash = doc.bash === undefined ? [] : doc.bash;
+	const tool = doc.tool === undefined ? [] : doc.tool;
 	if (!Array.isArray(bash)) throw new RulesConfigError('"bash" must be an array of tables ([[bash]])');
 	if (!Array.isArray(tool)) throw new RulesConfigError('"tool" must be an array of tables ([[tool]])');
 	return {

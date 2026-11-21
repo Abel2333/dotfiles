@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { readRegularJson, statSignature } from "./bounded-json.mjs";
 import { assertAdmission, withControl, readControl } from "./control.mjs";
 import { randomUUID } from "node:crypto";
 import { acquireLease, releaseLease } from "./lease.mjs";
@@ -15,37 +16,11 @@ export function validateMessage(messageId, message) {
   }
 }
 
-/** Read bounded regular JSON without following symlinks or blocking on special files. Throws on unsafe input. */
-export function readRegularJson(file, cap = MESSAGE_LIMITS.ledgerBytes) {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  try {
-    const stat = fs.fstatSync(fd, { bigint: true });
-    if (!stat.isFile() || stat.size > BigInt(cap) || stat.size < 1n) throw new Error("Invalid bounded regular JSON file");
-    const size = Number(stat.size);
-    const buffer = Buffer.alloc(size + 1);
-    let length = 0;
-    for (;;) {
-      const count = fs.readSync(fd, buffer, length, buffer.length - length, null);
-      length += count;
-      if (length > size) throw Object.assign(new Error("JSON file grew during read"), { code: "ERR_JSON_CHANGED" });
-      if (!count) break;
-    }
-    if (length !== size || statSignature(stat) !== statSignature(fs.fstatSync(fd, { bigint: true }))) {
-      throw Object.assign(new Error("JSON file changed during read"), { code: "ERR_JSON_CHANGED" });
-    }
-    try { return JSON.parse(buffer.subarray(0, length).toString("utf8")); }
-    catch { throw new SyntaxError("Invalid bounded regular JSON"); }
-  } finally { fs.closeSync(fd); }
-}
-
 function assertDirectory(dir) {
   if (!path.isAbsolute(dir) || fs.realpathSync(dir) !== dir || !fs.lstatSync(dir).isDirectory()) throw new Error("Invalid mailbox directory");
 }
 
 function ledgerPath(dir) { return path.join(dir, "mailbox.json"); }
-function statSignature(stat) {
-  return [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
-}
 
 /** Return a cheap change hint without opening the ledger; never use it to authorize a mutation. Throws on stat failure. */
 export function mailboxSignature(dir) {
@@ -65,7 +40,7 @@ function save(dir, ledger) {
 export function readMailbox(dir) {
   assertDirectory(dir);
   let ledger;
-  try { ledger = readRegularJson(ledgerPath(dir)); }
+  try { ledger = readRegularJson(ledgerPath(dir), MESSAGE_LIMITS.ledgerBytes); }
   catch (error) { if (error.code === "ENOENT") return undefined; throw error; }
   if (ledger.version !== 1 || !SAFE_ID.test(ledger.jobId) || !Array.isArray(ledger.messages) || ledger.messages.length > MESSAGE_LIMITS.messages || !Number.isSafeInteger(ledger.revision)) throw new Error("Invalid mailbox ledger");
   const ids = new Set();

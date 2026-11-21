@@ -121,8 +121,13 @@ class _Kernel:
         except BaseException as exc:
             error = error or type(exc).__name__
             traceback.print_exc(limit=10)
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            # A later cell can recover a removed working directory with chdir.
+            cwd = None
         return {"error": error, "value": value_text, "images": self.images,
-                "variables": self._variables(), "cwd": os.getcwd()}
+                "variables": self._variables(), "cwd": cwd}
 
 
 def main():

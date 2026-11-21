@@ -1,5 +1,6 @@
 import { StringEnum } from "@earendil-works/pi-ai";
-import { Type } from "typebox";
+import { type Static, type TSchema, Type } from "typebox";
+import { GOAL_IDENTIFIER_PATTERN, GOAL_LIMITS } from "./goal-state.mjs";
 
 /** Enumerate the supported dedicated goal request operations. */
 export const GOAL_OPERATIONS = [
@@ -15,25 +16,45 @@ export const GOAL_OPERATIONS = [
 /** Represent one supported dedicated goal request operation. */
 export type GoalOperation = (typeof GOAL_OPERATIONS)[number];
 
-const GoalDispositionSchema = StringEnum(
+function optionalNullable<T extends TSchema>(schema: T) {
+  // Type lists preserve null when a transport makes every field required.
+  return Type.Optional(Type.Unsafe<Static<T> | null>({
+    ...schema,
+    type: [schema.type, "null"],
+    ...(Array.isArray(schema.enum) ? { enum: [...schema.enum, null] } : {}),
+  }));
+}
+
+function identifier(maxLength: number, description: string) {
+  return Type.String({
+    minLength: 1,
+    maxLength,
+    pattern: GOAL_IDENTIFIER_PATTERN.source,
+    description,
+  });
+}
+
+const GoalDispositionSchema = optionalNullable(StringEnum(
   ["accepted", "rejected", "superseded"] as const,
-  { description: "Explicit parent disposition for a branch-owned terminal job result." },
-);
+  { description: "Disposition for a branch-owned terminal job. For direct evidence, omit or use null." },
+));
 const GoalRequirementSchema = Type.Object(
   {
-    id: Type.String({
-      minLength: 1,
-      maxLength: 96,
-      description: "Stable requirement ID. Do not reuse an ID for an unrelated requirement.",
-    }),
+    id: identifier(
+      GOAL_LIMITS.requirementIdBytes,
+      "Stable requirement ID, for example R-1. Preserve the description when reusing an ID.",
+    ),
     description: Type.String({ minLength: 1, maxLength: 2048 }),
   },
   { additionalProperties: false },
 );
 const GoalEvidenceSchema = Type.Object(
   {
-    id: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
-    requirementIds: Type.Array(Type.String({ minLength: 1, maxLength: 96 }), {
+    id: optionalNullable(identifier(
+      GOAL_LIMITS.evidenceIdBytes,
+      "Evidence ID. Omit or use null to generate an ID.",
+    )),
+    requirementIds: Type.Array(identifier(GOAL_LIMITS.requirementIdBytes, "ID from the current goal requirements."), {
       minItems: 1,
       maxItems: 16,
     }),
@@ -42,18 +63,22 @@ const GoalEvidenceSchema = Type.Object(
       maxLength: 4096,
       description: "File/artifact reference or actual deterministic command/test result.",
     }),
-    description: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
+    description: optionalNullable(Type.String({ minLength: 1, maxLength: 4096 })),
   },
   { additionalProperties: false },
 );
+const GoalPlanReferenceSchema = optionalNullable(Type.String({ minLength: 1, maxLength: 2048 }));
 const GoalDefinitionSchema = {
-  goalId: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  goalId: optionalNullable(identifier(
+    GOAL_LIMITS.goalIdBytes,
+    "New branch goal ID, for example docs-refresh. Omit or use null to generate an ID.",
+  )),
   objective: Type.String({ minLength: 1, maxLength: 2048 }),
   constraints: Type.Array(Type.String({ minLength: 1, maxLength: 256 }), {
     maxItems: 12,
   }),
   requirements: Type.Array(GoalRequirementSchema, { minItems: 1, maxItems: 16 }),
-  planReference: Type.Optional(Type.String({ minLength: 1, maxLength: 2048 })),
+  planReference: GoalPlanReferenceSchema,
 };
 
 const GoalSetSchema = Type.Object(GoalDefinitionSchema, {
@@ -61,11 +86,9 @@ const GoalSetSchema = Type.Object(GoalDefinitionSchema, {
 });
 const GoalGetSchema = Type.Object(
   {
-    finalAudit: Type.Optional(
-      Type.Boolean({
-        description: "Schedule one final-audit reminder for the next existing request.",
-      }),
-    ),
+    finalAudit: optionalNullable(Type.Boolean({
+      description: "Schedule one final-audit reminder for the next existing request.",
+    })),
   },
   { additionalProperties: false },
 );
@@ -80,7 +103,7 @@ const GoalReviseSchema = Type.Object(
       maxItems: 12,
     }),
     requirements: Type.Array(GoalRequirementSchema, { minItems: 1, maxItems: 16 }),
-    planReference: Type.Optional(Type.String({ minLength: 1, maxLength: 2048 })),
+    planReference: GoalPlanReferenceSchema,
   },
   { additionalProperties: false },
 );
@@ -90,14 +113,11 @@ const GoalRecordSchema = Type.Object(
       minimum: 1,
       description: "Current goal revision expected before accepting evidence or a disposition.",
     }),
-    jobId: Type.Optional(
-      Type.String({
-        minLength: 1,
-        maxLength: 128,
-        description: "Branch-owned terminal job ID for delegated evidence or a disposition.",
-      }),
-    ),
-    disposition: Type.Optional(GoalDispositionSchema),
+    jobId: optionalNullable(identifier(
+      128,
+      "For a delegated result, copy its branch-owned terminal job ID or unique prefix. For direct evidence, omit or use null.",
+    )),
+    disposition: GoalDispositionSchema,
     evidence: Type.Optional(GoalEvidenceSchema),
   },
   { additionalProperties: false },
@@ -108,11 +128,7 @@ const GoalReacceptSchema = Type.Object(
       minimum: 1,
       description: "Current goal revision against which an older terminal child result is accepted.",
     }),
-    jobId: Type.String({
-      minLength: 1,
-      maxLength: 128,
-      description: "Branch-owned terminal job ID dispatched at an older goal revision.",
-    }),
+    jobId: identifier(128, "Branch-owned terminal job ID or unique prefix for an older goal revision."),
     evidence: GoalEvidenceSchema,
   },
   { additionalProperties: false },
@@ -165,21 +181,41 @@ function withoutOptionalNulls(
   return normalized;
 }
 
+function trimIdentifier(value: unknown): unknown {
+  return typeof value === "string" ? value.trim() : value;
+}
+
 function normalizeEvidence(value: unknown): unknown {
   const evidence = object(value);
-  return evidence
-    ? withoutOptionalNulls(evidence, ["id", "description"])
-    : value;
+  if (!evidence) return value;
+  const normalized = withoutOptionalNulls(evidence, ["id", "description"]);
+  if (normalized.id !== undefined) normalized.id = trimIdentifier(normalized.id);
+  if (Array.isArray(normalized.requirementIds)) {
+    normalized.requirementIds = normalized.requirementIds.map(trimIdentifier);
+  }
+  return normalized;
 }
 
 function normalizePayload(operation: GoalOperation, value: unknown): unknown {
   const payload = object(value);
   if (!payload) return value;
-  if (operation === "set") {
-    return withoutOptionalNulls(payload, ["goalId", "planReference"]);
+  if (operation === "set" || operation === "revise") {
+    const normalized = withoutOptionalNulls(payload, operation === "set" ? ["goalId", "planReference"] : ["planReference"]);
+    // Existing callers could pad these IDs because goal-state trims them.
+    if (operation === "set" && normalized.goalId !== undefined) {
+      normalized.goalId = trimIdentifier(normalized.goalId);
+    }
+    if (Array.isArray(normalized.requirements)) {
+      normalized.requirements = normalized.requirements.map((value) => {
+        const requirement = object(value);
+        return requirement && typeof requirement.id === "string"
+          ? { ...requirement, id: requirement.id.trim() }
+          : value;
+      });
+    }
+    return normalized;
   }
   if (operation === "get") return withoutOptionalNulls(payload, ["finalAudit"]);
-  if (operation === "revise") return withoutOptionalNulls(payload, ["planReference"]);
   if (operation === "record") {
     const normalized = withoutOptionalNulls(payload, ["jobId", "disposition", "evidence"]);
     if (normalized.evidence !== undefined) normalized.evidence = normalizeEvidence(normalized.evidence);
@@ -194,10 +230,11 @@ function normalizePayload(operation: GoalOperation, value: unknown): unknown {
 }
 
 /**
- * Normalize documented strict-mode null placeholders before raw schema validation.
+ * Normalize optional nulls and legacy padded IDs before schema validation.
  *
- * Required fields are deliberately left unchanged: a required null must still fail
- * the public TypeBox schema instead of being treated as omitted.
+ * @param operation Fixed goal tool's operation.
+ * @param input Untrusted arguments from the caller.
+ * @returns Prepared input with required nulls and invalid ID values intact for validation.
  */
 export function prepareAgentGoalArguments(
   operation: GoalOperation,

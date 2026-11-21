@@ -63,15 +63,59 @@ export function sameSpace(left, right) {
   );
 }
 
-/** Test a stored row against a command-owned maintenance range. */
+/** @typedef {{ mode: 'all'|'global'|'current', projectKey?: string, includeLegacyProjectRows?: boolean }} MemoryRange */
+const GLOBAL_SCOPES = Object.freeze(["user", "env"]);
+
+function projectPartition(range) {
+  if (range.mode !== "current" || typeof range.projectKey !== "string") return undefined;
+  return {
+    key: range.projectKey,
+    requiredScope: range.includeLegacyProjectRows ? undefined : "project",
+  };
+}
+
+/**
+ * Test the exact scope partition of a stored row.
+ * @param {{ scope: string, project_key?: string|null }} row Stored identity fields.
+ * @param {MemoryRange} range Runtime-owned range. Expiry is independent of scope.
+ * @returns {boolean} Whether the row belongs to that range.
+ */
 export function inRange(row, range) {
-  return (
-    range.mode === "all" ||
-    ["user", "env"].includes(row.scope) ||
-    (range.mode === "current" &&
-      row.scope === "project" &&
-      row.project_key === range.projectKey)
-  );
+  if (range.mode === "all" || GLOBAL_SCOPES.includes(row.scope)) return true;
+  const project = projectPartition(range);
+  return Boolean(project && row.project_key === project.key &&
+    (project.requiredScope === undefined || row.scope === project.requiredScope));
+}
+
+/**
+ * Compile the same range into a parameterized filter for active rows.
+ * @param {MemoryRange} range Runtime-owned range and legacy row policy.
+ * @param {{ now?: string, qualified?: boolean }} options Exclude expiry at the supplied ISO time; qualify columns with m for FTS joins.
+ * @returns {{ where: string, params: string[] }} SQL filter and positional bindings.
+ */
+export function activeMemoryFilter(range, { now, qualified = false } = {}) {
+  const prefix = qualified ? "m." : "";
+  const clauses = [`${prefix}status = 'active'`];
+  const params = [];
+  if (now !== undefined) {
+    clauses.push(`(${prefix}expires_at IS NULL OR ${prefix}expires_at > ?)`);
+    params.push(now);
+  }
+  if (range.mode !== "all") {
+    const scopes = GLOBAL_SCOPES.map(() => "?").join(", ");
+    const parts = [`${prefix}scope IN (${scopes})`];
+    params.push(...GLOBAL_SCOPES);
+    const project = projectPartition(range);
+    if (project?.requiredScope !== undefined) {
+      parts.push(`(${prefix}scope = ? AND ${prefix}project_key = ?)`);
+      params.push(project.requiredScope, project.key);
+    } else if (project) {
+      parts.push(`${prefix}project_key = ?`);
+      params.push(project.key);
+    }
+    clauses.push(`(${parts.join(" OR ")})`);
+  }
+  return { where: clauses.join(" AND "), params };
 }
 
 function terms(text) {
@@ -209,15 +253,28 @@ export function saveRecord(db, memory, request, now, sourceSession) {
       old = exact[0];
     }
     if (old) {
-      const unchanged = [
+      const assertionUnchanged = [
         "kind",
         "content",
         "keywords",
         "confidence",
         "expires_at",
       ].every((key) => old[key] === memory[key]);
+      // An idempotent save may omit provenance. Keep unspecified fields when
+      // applying a correction to the evidence for the same assertion.
+      const next = assertionUnchanged
+        ? {
+            ...memory,
+            evidence_source: request.evidenceSource === undefined
+              ? old.evidence_source
+              : memory.evidence_source,
+            evidence: request.evidence === undefined ? old.evidence : memory.evidence,
+          }
+        : memory;
+      const unchanged = assertionUnchanged &&
+        old.evidence_source === next.evidence_source && old.evidence === next.evidence;
       if (!unchanged) {
-        updateRow(db, old, memory, now, sourceSession);
+        updateRow(db, old, next, now, sourceSession);
         event(db, old.id, "updated", { subject: old.subject }, now);
       }
       return {

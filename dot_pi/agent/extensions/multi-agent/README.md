@@ -77,7 +77,7 @@ accepts it, a ready marker:
   "title": "Plan name",
   "objective": "What is implemented",
   "constraints": ["Keep scope"],
-  "verification": ["node --test"],
+  "verification": ["node --check dot_pi/agent/extensions/multi-agent/parent-guard.mjs"],
   "writeScopes": [{"path": "/absolute/project/root/src", "type": "directory"}],
   "deploymentTargets": [],
   "workspacePolicy": ["project", "worktree"]
@@ -158,8 +158,11 @@ redirects, and parent-only deployment targets are denied. Shell/Python execution
 remains governed by the existing role and workspace contract and is explicitly
 not a file sandbox.
 
-Known orchestration and goal tools route to their own validators in strict mode;
-verified `memory_search`, `memory_inventory` and `exa_search` remain read-only.
+Known orchestration and goal tools route to their own validators in strict mode.
+`memory_search`, `memory_inventory`, and verified Exa MCP search and fetch calls
+remain read-only. Feasibility and implementer jobs can use the same three Exa
+MCP tools after verifying the configured connection. Scouts and reviewers skip
+MCP startup.
 `memory_save` and `memory_reconcile` route to the memory extension's own content,
 scope and concurrency validators without a project file/execute grant.
 `memory_reconcile` additionally requires a parent-session `/memory-maintain`
@@ -447,8 +450,8 @@ tokens. Failure before a new answer cannot return the old answer. Live accountin
 uses only new execution events. Metrics expose bounded provenance without transcript
 content. Older jobs without continuation metadata keep their existing behavior.
 A session fork restores model context, not Python kernel memory, processes, or
-external state. After source deployment, the parent must reload Pi before these
-new tools become callable; offline tests do not constitute a live smoke test.
+external state. After deploying the source, use `/reload` in Pi to load the
+continuation tools.
 
 ## Resume After Confirmed Interruption
 
@@ -808,20 +811,27 @@ counter. A plan checklist does not silently accept a runtime requirement.
 ## Strict Workflow Boundaries
 
 In strict mode, parent reads, searches, and bounded static inspection remain
-available during delegation through the independent security gate. Without a valid
-frozen task authorization, parent file effects and executable checks are denied even
-when no child is active. Known orchestration and goal tools route to their own
-validators; unknown tools fail closed. Active implementers and reviewers also exclude
-parent project writes and executable checks
-to protect the shared workspace. Tests may write artifacts, so they are not
-read-only inspection. Active scouts do not exclude independent parent work once task
-authorization exists. Active feasibility work permits independent writes only when it is research-only
-or its scratch/worktree root is known to be disjoint; overlapping roots or
-unproven isolation retain the conflict. Pending non-scout starts, including
-feasibility and unknown roles, exclude effects until their start results resolve.
-Conflict reasons include known job IDs and pending tool-call IDs. Await a pending
-start result to obtain its job ID, then use `wait` or `wait_many` to observe
-completion, or `authorize` when that job needs approval.
+available during delegation through the independent security gate. Native
+`write` and `edit` calls to project files require a valid frozen task grant.
+Known orchestration and goal tools route to their own validators, and unknown
+tools fail closed.
+
+The parent applies shared-workspace conflict checks to Bash, PowerShell, and
+Python calls. Once a call clears that check, the independent security gate
+handles any required execution approval. The configured `python exec` rule
+asks for confirmation of the submitted source. Git commands require explicit
+execute authorization.
+
+Active implementers and reviewers block parent project writes and executable
+checks to protect the shared workspace. Active scouts permit independent parent
+work under the applicable authorization. Active feasibility work permits
+independent writes when it is research-only or when its scratch or worktree
+root is known to be disjoint. Overlapping roots and unproven isolation retain
+the conflict. Pending non-scout starts, including feasibility and unknown
+roles, exclude effects until their start results resolve. Conflict reasons
+include known job IDs and pending tool-call IDs. Await a pending start result
+to obtain its job ID, then use `wait` or `wait_many` to observe completion, or
+`authorize` when that job needs approval.
 
 Parent-owned Markdown metadata below an in-worktree `plans/` directory remains
 readable and writable, including nested plugin plans. Non-Markdown files,
@@ -837,15 +847,12 @@ After four successful post-result inspection calls, the next inspection result
 may carry one advisory to reuse delegated evidence or request a targeted scout.
 This is not a hard limit: inspection remains available. The advisory is bounded
 to one per user turn, ignores denied/error results and plan metadata, and never
-starts an extra model turn or emits log-driven reminders. Static final checks
-also do not consume its budget: bounded `sha256sum`, `cmp`, `git diff --check`,
-and `node --check` commands. Implementers self-test; reviewers remain
-static/read-only and identify verification gaps. The parent owns delivery and
-independently executes key final acceptance checks on the final working tree,
-including uncommitted changes, after all workspace conflicts described above
-have cleared. Child logs are evidence, not parent execution. Unrun required
-checks remain explicit gaps. Avoid redundant full-suite loops without changes
-or failures.
+starts an extra model turn or emits log-driven reminders. Bounded static checks
+such as `sha256sum`, `cmp`, and `node --check` preserve that budget. Implementers
+verify their changes, and reviewers identify verification gaps through static
+inspection. The parent independently checks the final working tree, including
+uncommitted changes, after the workspace conflicts described above have cleared.
+Report any required checks that still need to run.
 
 ## Observation Waits
 
@@ -873,46 +880,20 @@ Old detached observer registrations are historical only and are never restored.
 
 ## Verification
 
-Run the scope authorization checks without live provider calls:
+From the managed source root, check JavaScript syntax without starting Pi or
+making provider calls.
 
 ```nu
-node --check dot_pi/agent/extensions/multi-agent/plan-authorization.mjs
-node --check dot_pi/agent/extensions/multi-agent/plan-execution.mjs
 node --check dot_pi/agent/extensions/multi-agent/parent-guard.mjs
-with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/plan-authorization.test.mjs dot_pi/agent/extensions/multi-agent/test/plan-authorization-integration.test.mjs dot_pi/agent/extensions/multi-agent/test/plan-authorization-recovery.test.mjs dot_pi/agent/extensions/multi-agent/test/plan-execution.test.mjs dot_pi/agent/extensions/multi-agent/test/plan-revocation.test.mjs dot_pi/agent/extensions/multi-agent/test/task-authorization.test.mjs dot_pi/agent/extensions/multi-agent/test/task-authorization-integration.test.mjs dot_pi/agent/extensions/multi-agent/test/parent-guard.test.mjs }
-```
-
-Parent verification that runs Git commands must first obtain explicit execute
-authorization for that verification task. `git status`, `git diff`, and
-`git diff --check` are intentionally not classified as read-only because Git
-configuration, fsmonitor and external conversion can execute programs. Non-Git
-bounded checks such as `sha256sum`, `cmp`, and `node --check` remain read-only.
-
-Run the focused observation checks without live provider calls:
-
-```nu
-with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/delivery-receipts.test.mjs dot_pi/agent/extensions/multi-agent/test/presentation.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-policy.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-observer.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-lifecycle.test.mjs dot_pi/agent/extensions/multi-agent/test/wait-loop.test.mjs dot_pi/agent/extensions/multi-agent/test/parent-task.test.mjs dot_pi/agent/extensions/multi-agent/test/parent-task-integration.test.mjs dot_pi/agent/extensions/multi-agent/test/runtime.test.mjs dot_pi/agent/extensions/multi-agent/test/goal-integration.test.mjs }
-```
-
-Other source-path checks:
-
-```nu
-with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/resume.test.mjs dot_pi/agent/extensions/multi-agent/test/resume-history.test.mjs dot_pi/agent/extensions/multi-agent/test/resume-workspace.test.mjs dot_pi/agent/extensions/multi-agent/test/resume-rpc.test.mjs }
 node --check dot_pi/agent/extensions/multi-agent/control.mjs
-node --check dot_pi/agent/extensions/multi-agent/execution.mjs
-node --check dot_pi/agent/extensions/multi-agent/execution-wrapper.mjs
-with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/interrupt.test.mjs dot_pi/agent/extensions/multi-agent/test/execution.test.mjs dot_pi/agent/extensions/security/test/approval.test.mjs }
 node --check dot_pi/agent/extensions/multi-agent/mailbox.mjs
-node --check dot_pi/agent/extensions/multi-agent/rpc-protocol.mjs
-node --check dot_pi/agent/extensions/multi-agent/scout-rpc.mjs
-with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/mailbox.test.mjs dot_pi/agent/extensions/multi-agent/test/rpc-protocol.test.mjs dot_pi/agent/extensions/multi-agent/test/scout-rpc.test.mjs dot_pi/agent/extensions/multi-agent/test/send.test.mjs }
-node --check dot_pi/agent/extensions/multi-agent/startup-contract.mjs
-node --check dot_pi/agent/extensions/multi-agent/goal-state.mjs
-node --check dot_pi/agent/extensions/multi-agent/goal-reminder.mjs
-with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/followup.test.mjs dot_pi/agent/extensions/multi-agent/test/followup-contract.test.mjs dot_pi/agent/extensions/multi-agent/test/followup-completed.test.mjs dot_pi/agent/extensions/multi-agent/test/goal-api.test.mjs dot_pi/agent/extensions/multi-agent/test/goal-state.test.mjs dot_pi/agent/extensions/multi-agent/test/goal-integration.test.mjs dot_pi/agent/extensions/multi-agent/test/startup-contract.test.mjs dot_pi/agent/extensions/multi-agent/test/parent-guard.test.mjs dot_pi/agent/extensions/multi-agent/test/runtime.test.mjs dot_pi/agent/extensions/multi-agent/test/thinking.test.mjs }
-with-env { TMPDIR: "/tmp", PI_OFFLINE: "1" } { node --test --test-concurrency=1 dot_pi/agent/extensions/multi-agent/test/*.test.mjs dot_pi/agent/extensions/security/test/*.test.mjs }
 ```
 
-The final command includes the existing offline Pi loader/resource checks.
-Managed-source delivery and any Pi reload remain parent/user-controlled; this
-extension does not synchronize runtime files or reload itself.
+After applying the changed paths with chezmoi, compare the scoped source and
+deployed copies with `cmp`. Use `/reload` to load the deployment in Pi. Run
+`/agent-wait status` to inspect the parent task, and `/agent-task status` or
+`/agent-plan status` to inspect selected grants.
+
+Git verification commands, including `git status`, `git diff`, and
+`git diff --check`, require explicit execute authorization. Git configuration,
+fsmonitor, and external conversion can execute programs.

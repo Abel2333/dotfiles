@@ -7,7 +7,8 @@ import { readSessionBytes } from "./session-history";
 import { readResumeBytes, parseResumeJson } from "./resume-history";
 import { assertSourceDirectory, validateFollowupSource } from "./continuation";
 import { newExecutionEntryFilter } from "./continuation-boundary.mjs";
-import { initializeMailbox, observeMailbox, readRegularJson, admitMessage, finishMailbox } from "./mailbox.mjs";
+import { readRegularJson } from "./bounded-json.mjs";
+import { initializeMailbox, observeMailbox, admitMessage, finishMailbox } from "./mailbox.mjs";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -803,7 +804,7 @@ async function markOrphaned(
   reason: string,
 ): Promise<SubagentJobRecord> {
   const now = new Date().toISOString();
-  if (readRegularJson(jobPath(jobDir)).transport === "rpc") {
+  if ((readRegularJson(jobPath(jobDir)) as SubagentJobRecord).transport === "rpc") {
     try { await finishMailbox(jobDir, "Supervisor orphaned; uncertain sends are not replayed"); }
     catch { /* A damaged auxiliary ledger must not prevent terminal reconciliation. Admission still fails closed. */ }
   }
@@ -844,7 +845,7 @@ async function markStartFailed(
   message: string,
 ): Promise<{ job: SubagentJobRecord; live: JobLiveSnapshot }> {
   const now = new Date().toISOString();
-  if (readRegularJson(jobPath(jobDir)).transport === "rpc") {
+  if ((readRegularJson(jobPath(jobDir)) as SubagentJobRecord).transport === "rpc") {
     try { await finishMailbox(jobDir, "Job failed to start"); }
     catch { /* Preserve the retained failure even when auxiliary receipts cannot be finalized. */ }
   }

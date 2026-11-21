@@ -17,14 +17,23 @@ import type {
   ExtensionCommandContext,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
-import { recordView, saveRecord } from "./records.mjs";
+import { type Static, type TSchema, Type } from "typebox";
+import { activeMemoryFilter, inRange, recordView, saveRecord } from "./records.mjs";
 import { registerMaintenance } from "./maintenance.ts";
 
 const StringEnum = <T extends readonly string[]>(
   values: T,
   options: Record<string, unknown> = {},
 ) => Type.Unsafe<T[number]>({ type: "string", enum: [...values], ...options });
+
+function optionalNullable<T extends TSchema>(schema: T) {
+  // Type lists preserve null when a transport makes every field required.
+  return Type.Optional(Type.Unsafe<Static<T> | null>({
+    ...schema,
+    type: [schema.type, "null"],
+    ...(Array.isArray(schema.enum) ? { enum: [...schema.enum, null] } : {}),
+  }));
+}
 
 type MemoryScope = "user" | "project" | "env" | "task";
 type MemoryKind = "preference" | "convention" | "fact" | "decision" | "todo";
@@ -275,43 +284,6 @@ export function createMemoryExtension(
     return terms.length > 0
       ? terms.map((term) => `"${term}"`).join(" OR ")
       : "";
-  }
-
-  function extractTextParts(content: unknown): string[] {
-    if (typeof content === "string") return [content];
-    if (!Array.isArray(content)) return [];
-
-    const parts: string[] = [];
-    for (const block of content) {
-      if (!block || typeof block !== "object") continue;
-      const typed = block as {
-        type?: string;
-        text?: string;
-        name?: string;
-        arguments?: unknown;
-      };
-      if (typed.type === "text" && typeof typed.text === "string") {
-        parts.push(typed.text);
-      } else if (typed.type === "toolCall" && typeof typed.name === "string") {
-        parts.push(
-          `Tool call: ${typed.name} ${JSON.stringify(typed.arguments ?? {})}`,
-        );
-      }
-    }
-    return parts;
-  }
-
-  function getLastUserText(ctx: ExtensionContext): string {
-    const branch = ctx.sessionManager.getBranch() as Array<{
-      type: string;
-      message?: { role?: string; content?: unknown };
-    }>;
-    for (let i = branch.length - 1; i >= 0; i--) {
-      const entry = branch[i];
-      if (entry.type !== "message" || entry.message?.role !== "user") continue;
-      return extractTextParts(entry.message.content).join("\n").trim();
-    }
-    return "";
   }
 
   // Combined text helpers used by the safety classifiers below. The two
@@ -617,12 +589,11 @@ export function createMemoryExtension(
     };
   }
 
-  function scopeAllowed(memory: MemoryRecord, cwd: string): boolean {
+  function recallAllowed(memory: MemoryRecord, range: Parameters<typeof inRange>[1]): boolean {
     if (memory.status !== "active") return false;
     if (memory.expires_at && new Date(memory.expires_at).getTime() <= clock())
       return false;
-    if (memory.scope === "user" || memory.scope === "env") return true;
-    return memory.project_key === toProjectKey(cwd);
+    return inRange(memory, range);
   }
 
   function daysSince(iso: string | null): number {
@@ -670,21 +641,24 @@ export function createMemoryExtension(
     const queryTokens = new Set(tokenize(`${query} ${cwd}`));
     const byId = new Map<number, MemoryRecord & { ftsScore?: number }>();
     const ftsQuery = sanitizeFtsQuery(query);
+    const range = { mode: "current" as const, projectKey: toProjectKey(cwd) };
+    // Retained task rows participated in the pinned and recent fallbacks.
+    const historyRange = { ...range, includeLegacyProjectRows: true };
+    const now = nowIso();
+    const history = activeMemoryFilter(historyRange, { now });
 
     if (ftsQuery) {
+      const lexical = activeMemoryFilter(range, { now, qualified: true });
       const rows = db
         .prepare(
           `SELECT m.*, bm25(memory_fts) AS rank
        FROM memory_fts
        JOIN memories m ON m.id = memory_fts.rowid
-       WHERE memory_fts MATCH ?
-         AND m.status = 'active'
-         AND (m.expires_at IS NULL OR m.expires_at > ?)
-         AND (m.scope IN ('user','env') OR (m.scope='project' AND m.project_key=?))
+       WHERE memory_fts MATCH ? AND ${lexical.where}
        ORDER BY rank
        LIMIT 40`,
         )
-        .all(ftsQuery, nowIso(), toProjectKey(cwd)) as Array<
+        .all(ftsQuery, ...lexical.params) as Array<
         MemoryRecord & { rank: number }
       >;
       for (const row of rows) {
@@ -698,32 +672,27 @@ export function createMemoryExtension(
     const pinned = db
       .prepare(
         `SELECT * FROM memories
-     WHERE status = 'active'
-       AND pinned = 1
-       AND (expires_at IS NULL OR expires_at > ?)
-       AND (scope IN ('user', 'env') OR project_key = ?)
+     WHERE ${history.where} AND pinned = 1
      ORDER BY updated_at DESC
      LIMIT 30`,
       )
-      .all(nowIso(), toProjectKey(cwd)) as MemoryRecord[];
+      .all(...history.params) as MemoryRecord[];
     for (const row of pinned)
       byId.set(row.id, { ...row, ftsScore: byId.get(row.id)?.ftsScore ?? 0 });
 
     const recentProject = db
       .prepare(
         `SELECT * FROM memories
-     WHERE status = 'active'
-       AND (expires_at IS NULL OR expires_at > ?)
-       AND (scope IN ('user', 'env') OR project_key = ?)
+     WHERE ${history.where}
      ORDER BY updated_at DESC
      LIMIT 80`,
       )
-      .all(nowIso(), toProjectKey(cwd)) as MemoryRecord[];
+      .all(...history.params) as MemoryRecord[];
     for (const row of recentProject)
       byId.set(row.id, { ...row, ftsScore: byId.get(row.id)?.ftsScore ?? 0 });
 
     const ranked = Array.from(byId.values())
-      .filter((memory) => scopeAllowed(memory, cwd))
+      .filter((memory) => recallAllowed(memory, historyRange))
       .map((memory) => ({
         ...memory,
         score: scoreMemory(memory, queryTokens, memory.ftsScore ?? 0),
@@ -860,16 +829,18 @@ export function createMemoryExtension(
       description: "List recent active memories",
       handler: async (_args, ctx) => {
         const db = openDb();
+        const { where, params } = activeMemoryFilter(
+          { mode: "current", projectKey: toProjectKey(ctx.cwd), includeLegacyProjectRows: true },
+          { now: nowIso() },
+        );
         const rows = db
           .prepare(
             `SELECT * FROM memories
-         WHERE status = 'active'
-           AND (expires_at IS NULL OR expires_at > ?)
-           AND (scope IN ('user', 'env') OR project_key = ?)
+         WHERE ${where}
          ORDER BY pinned DESC, updated_at DESC
          LIMIT 30`,
           )
-          .all(nowIso(), toProjectKey(ctx.cwd)) as MemoryRecord[];
+          .all(...params) as MemoryRecord[];
         sendDisplayMessage(pi, formatSearchResults(rows));
       },
     });
@@ -1107,6 +1078,39 @@ export function createMemoryExtension(
     },
   });
 
+  const optionalSaveParameters = {
+    keywords: optionalNullable(Type.Array(Type.String(), {
+      description: "Keywords for search indexing",
+    })),
+    confidence: optionalNullable(Type.Number({ description: "Confidence 0-1, default 0.9" })),
+    ttlDays: optionalNullable(Type.Number({
+      minimum: 1,
+      maximum: 30,
+      description: "Only explicitly temporary facts need expiry. Omit or use null for durable memories.",
+    })),
+    targetId: optionalNullable(Type.Integer({
+      minimum: 1,
+      description: "For a targeted update, copy id and version from the same memory_search or memory_inventory result. Omit or use null when saving without a target.",
+    })),
+    expectedVersion: optionalNullable(Type.String({
+      pattern: "^[a-f0-9]{64}$",
+      description: "Version from the selected targetId record. Omit or use null when targetId is absent.",
+    })),
+    candidateToken: optionalNullable(Type.String({
+      pattern: "^[a-f0-9]{64}$",
+      description: "Copy from needs_resolution only when confirming a separate topic. Otherwise omit or use null.",
+    })),
+    distinctReason: optionalNullable(Type.String({
+      minLength: 8,
+      maxLength: 600,
+      description: "With candidateToken, explain why the new memory is a separate topic.",
+    })),
+    evidenceSource: optionalNullable(
+      StringEnum(["user", "tool", "mixed", "assistant", "unknown"] as const),
+    ),
+    evidence: optionalNullable(Type.String({ maxLength: 300 })),
+  };
+  const optionalSaveKeys = Object.keys(optionalSaveParameters) as (keyof typeof optionalSaveParameters)[];
   pi.registerTool({
     name: "memory_save",
     label: "Memory Save",
@@ -1116,7 +1120,7 @@ export function createMemoryExtension(
     promptSnippet:
       "Save durable facts, preferences, conventions, or decisions to long-term memory.",
     promptGuidelines: [
-      "Use memory_save to update the existing record for the same topic, retaining one current-state statement. Search first; reuse targetId and expectedVersion across renamed topics or kinds. Never add a new memory merely to negate an old one.",
+      "Use memory_save to update the existing record for the same topic. Search first and copy targetId and expectedVersion from the same result. Omit both or use null if there is no target. Never add a new memory merely to negate an old one.",
       "If memory_save returns needs_resolution, inspect candidates and update a matching ID, or provide its candidateToken and a concrete distinctReason only for a genuinely different topic. needs_maintenance requires /memory-maintain, not another insertion.",
       "For memory_save factual/environment claims, provide evidenceSource and a concrete evidence reference; omitted provenance is unknown, never assumed to be the user.",
       "Use memory_save when the user explicitly states a preference, convention, rule, or decision that should carry forward to future sessions.",
@@ -1141,54 +1145,21 @@ export function createMemoryExtension(
           "Short stable key for this memory (e.g., 'pi-agent-bash-nix-store')",
       }),
       content: Type.String({ description: "One concise memory sentence" }),
-      keywords: Type.Optional(
-        Type.Array(Type.String(), {
-          description: "Keywords for search indexing",
-        }),
-      ),
-      confidence: Type.Optional(
-        Type.Number({ description: "Confidence 0-1, default 0.9" }),
-      ),
-      ttlDays: Type.Optional(
-        Type.Union([Type.Null(), Type.Number({ minimum: 1, maximum: 30 })], {
-          description:
-            "Only explicitly temporary facts need expiry; omit/null for durable preferences and decisions.",
-        }),
-      ),
-      targetId: Type.Optional(
-        Type.Integer({
-          minimum: 1,
-          description:
-            "Existing memory ID to update; keeps its subject and scope.",
-        }),
-      ),
-      expectedVersion: Type.Optional(
-        Type.String({
-          pattern: "^[a-f0-9]{64}$",
-          description: "Required with targetId; from memory_search/inventory.",
-        }),
-      ),
-      candidateToken: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
-      distinctReason: Type.Optional(
-        Type.String({
-          minLength: 8,
-          maxLength: 600,
-          description:
-            "Why a candidate-related new memory is a separate topic.",
-        }),
-      ),
-      evidenceSource: Type.Optional(
-        StringEnum(["user", "tool", "mixed", "assistant", "unknown"] as const),
-      ),
-      evidence: Type.Optional(Type.String({ maxLength: 300 })),
+      ...optionalSaveParameters,
     }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, input, _signal, _onUpdate, ctx) {
       maintenance.assertWritable();
       _signal?.throwIfAborted();
+      const params = { ...input };
+      for (const key of optionalSaveKeys) {
+        if (params[key] === null) delete params[key];
+      }
       const memory = parseMemory(params);
       if (
         params.targetId !== undefined &&
-        (!Number.isSafeInteger(params.targetId) || params.targetId < 1)
+        (typeof params.targetId !== "number" ||
+          !Number.isSafeInteger(params.targetId) ||
+          params.targetId < 1)
       )
         throw new Error("Invalid memory ID.");
       if (
@@ -1214,7 +1185,7 @@ export function createMemoryExtension(
           existing.scope !== memory.scope)
       )
         throw new Error(
-          "Update target is missing or outside the requested scope.",
+          "Update target is missing or outside the requested scope. Use memory_search and copy id to targetId and version to expectedVersion from the same visible record.",
         );
       // Resolve identity before content-based classification can move an update.
       if (!existing) {
@@ -1244,19 +1215,15 @@ export function createMemoryExtension(
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
+    // Pi persists the incoming user message after this hook returns.
+    if (event.messageType !== "user" || !event.prompt.trim()) return undefined;
     const config = loadConfig();
-    if (!config.enabled) return undefined;
-
-    const query = getLastUserText(ctx);
-
-    if (!config.autoInjectEnabled || !query.trim()) {
-      return undefined;
-    }
+    if (!config.enabled || !config.autoInjectEnabled) return undefined;
 
     const db = openDb();
     const recalled = recallMemories(
       db,
-      query,
+      event.prompt,
       ctx.cwd,
       config.autoInjectMaxItems,
     );

@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { acquireLease, releaseLease } from "./lease.mjs";
-import { readRegularJson } from "./mailbox.mjs";
+import { readRegularJson } from "./bounded-json.mjs";
 
 /** Atomically persist private control evidence; callers serialize updates with withControl. */
 export function saveControlFile(file, value) {

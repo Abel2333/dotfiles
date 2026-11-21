@@ -113,10 +113,10 @@ Call the model-only `agent_authorization({action, kind, workId})` tool to close
 the whole work at acceptance; it can only status/complete/revoke and never
 approves, widens or prompts. Chat text, plan status, goal state, transcript
 records, and model-supplied booleans are not approval.
-Git verification commands need explicit execute authorization; verified
-`memory_search` and `exa_search` remain read-only while `memory_save` remains a
-native durable write through its own content and safety validators. This does not
-authorize other file or execution effects.
+Git verification commands need explicit execute authorization. Verified
+`memory_search` and official Exa MCP search and fetch calls remain read-only.
+`memory_save` is a native durable write through its own content and safety
+validators. Other file and execution effects still require authorization.
 
 ## 4. Goal Continuity When Available
 

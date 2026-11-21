@@ -12,8 +12,9 @@ do not turn feasibility work into an implementation plan or broad redesign.
 
 Runner grants depend on the assigned workspace:
 
-- `research`: `read`, `grep`, `find`, `ls`, `bash`, `exa_search`, and
-  `subagent_metrics`, all used read-only. `subagent`, all seven goal tools
+- `research` allows `read`, `grep`, `find`, `ls`, `bash`, and `subagent_metrics`,
+  plus the official Exa MCP search and fetch tools. Keep all calls read-only.
+  `subagent`, all seven goal tools
   (`agent_goal`, `agent_goal_set`, `agent_goal_revise`, `agent_goal_record`,
   `agent_goal_reaccept`, `agent_goal_complete`, and `agent_goal_abandon`), and
   all eight launch tools (`subagent_start`, `subagent_start_many`,

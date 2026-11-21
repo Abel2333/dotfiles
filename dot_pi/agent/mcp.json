@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "exa": {
+      "url": "https://mcp.exa.ai/mcp?tools=web_search_exa,web_search_advanced_exa,web_fetch_exa",
+      "headers": { "x-api-key": "${EXA_API_KEY}" },
+      "exposure": "hidden",
+      "toolExposure": {
+        "web_search_exa": "direct",
+        "web_search_advanced_exa": "direct",
+        "web_fetch_exa": "direct"
+      }
+    }
+  }
+}

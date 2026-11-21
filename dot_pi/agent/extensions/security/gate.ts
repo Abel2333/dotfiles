@@ -20,25 +20,19 @@
  */
 
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readControl } from "../multi-agent/control.mjs";
 import { createApprovalRequest, waitForApprovalResponse } from "./approval";
+import { confirmApproval } from "./approval-dialog";
 import { evaluate, type MatchedRule } from "./engine/evaluate";
 import { parseRules, type RulesConfig } from "./engine/rules";
 import { writeLog } from "./logger";
-import * as pythonRuntime from "../python-repl/runtime.mjs";
 import { requirePythonRuntimeContract } from "./python-runtime-contract.mjs";
 
 const RULES_PATH = join(getAgentDir(), "security-rules.toml");
 const MAX_PENDING_HINTS = 256;
-
-type PythonRuntime = {
-	DEFAULT_PROJECT_ID: string;
-	describeProject(projectId?: string, options?: { projectsRoot?: string }): { path: string };
-	PROJECT_ROOT: string;
-	pythonProjectHome(environment?: NodeJS.ProcessEnv): string;
-};
 
 type PendingHint = Pick<MatchedRule, "name" | "reason">;
 
@@ -58,25 +52,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function pythonProjectDisplay(
-	toolName: string,
-	input: unknown,
-	runtime: PythonRuntime,
-): { id: string; path?: string; label: string } | undefined {
-	if (toolName !== "python" || !isRecord(input) || input.action !== "exec") return undefined;
-	const rawId = input.project === undefined ? runtime.DEFAULT_PROJECT_ID : input.project;
+async function pythonProjectDisplay(input: Record<string, unknown>) {
+	const catalog = await import("../python-repl/projects.mjs");
+	requirePythonRuntimeContract(catalog);
+	const rawId = input.project === undefined ? catalog.DEFAULT_PROJECT_ID : input.project;
 	const id = typeof rawId === "string" ? rawId : "<invalid>";
 	try {
-		const project = runtime.describeProject(id, { projectsRoot: runtime.PROJECT_ROOT });
+		const project = catalog.describeProject(id, { projectsRoot: catalog.PROJECT_ROOT });
 		return { id, path: project.path, label: `${id} (${project.path})` };
 	} catch {
 		return { id, label: `${id} (unregistered)` };
 	}
-}
-
-function isDelegatedPythonExec(toolName: string, input: unknown): boolean {
-	return toolName === "python" && isRecord(input) && input.action === "exec" &&
-		typeof process.env.PI_MULTI_AGENT_ROLE === "string" && process.env.PI_MULTI_AGENT_ROLE.trim() !== "";
 }
 
 /** Collect the model's most recent explanation text for display in ask dialogs. */
@@ -121,7 +107,6 @@ async function handleToolCall(
 	ctx: ExtensionContext,
 	toolCallId: string,
 	pendingHints: Map<string, PendingHint>,
-	runtime: PythonRuntime,
 	policyHome: string,
 ): Promise<{ block: true; reason: string } | undefined> {
 	let text: string;
@@ -164,7 +149,16 @@ async function handleToolCall(
 
 	const command = isRecord(input) && typeof input.command === "string" ? input.command : undefined;
 	const filePath = isRecord(input) && typeof input.path === "string" ? input.path : undefined;
-	const pythonProject = pythonProjectDisplay(toolName, input, runtime);
+	let pythonProject: Awaited<ReturnType<typeof pythonProjectDisplay>> | undefined;
+	if (toolName === "python" && isRecord(input) && input.action === "exec") {
+		try {
+			pythonProject = await pythonProjectDisplay(input);
+		} catch {
+			const reason = "Python project catalog unavailable. Python execution requires registered project metadata.";
+			writeLog({ timestamp: new Date().toISOString(), module: "gate", action: "blocked", tool: toolName, reason, userChoice: "auto-blocked" });
+			return { block: true, reason };
+		}
+	}
 	const reason = matched.reason || matched.name;
 	const auditReason = pythonProject
 		? `${reason} [project=${pythonProject.id}; path=${pythonProject.path ?? "unregistered"}]`
@@ -191,7 +185,7 @@ async function handleToolCall(
 		return undefined;
 	}
 
-	if (isDelegatedPythonExec(toolName, input)) {
+	if (pythonProject && process.env.PI_MULTI_AGENT_ROLE?.trim()) {
 		const delegatedReason = `${auditReason} (Python execution is not enabled for delegated agents.)`;
 		writeLog({ ...baseLog, action: "blocked", reason: `${matched.name}: ${delegatedReason}`, userChoice: "auto-blocked" });
 		return { block: true, reason: delegatedReason };
@@ -258,19 +252,16 @@ async function handleToolCall(
 		return { block: true, reason: `${auditReason} (no UI available for confirmation)` };
 	}
 
-	const theme = ctx.ui.theme;
 	const confirmMessage = [
-		`${theme.bold("Rule:")} ${matched.name}`,
-		"",
-		...(pythonProject ? [`${theme.bold("Project:")} ${pythonProject.label}`, ""] : []),
-		...(command ? [`${theme.bold("Command:")} ${command}`, ""] : []),
-		...(filePath ? [`${theme.bold("Path:")} ${filePath}`, ""] : []),
-		`${theme.bold("Reason:")} ${theme.fg("warning", auditReason)}`,
-		"",
-		`${theme.bold("Model said:")} ${getModelReasoning(ctx)}`,
-	].join("\n");
+		`Rule: ${matched.name}`,
+		...(pythonProject ? [`Project: ${pythonProject.label}`] : []),
+		...(command ? [`Command:\n${command}`] : []),
+		...(filePath ? [`Path: ${filePath}`] : []),
+		`Reason:\n${auditReason}`,
+		`Model said:\n${getModelReasoning(ctx)}`,
+	].join("\n\n");
 
-	const approved = await ctx.ui.confirm("Allow this action?", confirmMessage);
+	const approved = await confirmApproval(ctx, "Allow this action?", confirmMessage, { initialChoice: "approve" });
 
 	writeLog({
 		...baseLog,
@@ -286,8 +277,7 @@ async function handleToolCall(
 }
 
 export function registerGate(pi: ExtensionAPI): void {
-	const runtime = requirePythonRuntimeContract(pythonRuntime) as PythonRuntime;
-	const policyHome = runtime.pythonProjectHome();
+	const policyHome = process.env.PI_SECURITY_POLICY_HOME || homedir();
 	const pendingHints = new Map<string, PendingHint>();
 	pi.on("tool_call", async (event, ctx) => {
 		return handleToolCall(
@@ -296,7 +286,6 @@ export function registerGate(pi: ExtensionAPI): void {
 			ctx,
 			event.toolCallId,
 			pendingHints,
-			runtime,
 			policyHome,
 		);
 	});

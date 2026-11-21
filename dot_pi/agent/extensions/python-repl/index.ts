@@ -24,7 +24,7 @@ function bounded(text: string): string {
 export default function pythonRepl(pi: ExtensionAPI, kernelOptions: Record<string, unknown> = {}): void {
   const kernel = new PythonKernel(kernelOptions);
   let sessionId: string | undefined;
-  let notice = "Python memory is not restored from chat history. Use python status to inspect the live kernel.";
+  let notice = "";
 
   const resetLifecycle = async (reason: string) => {
     await kernel.reset(reason);
@@ -52,7 +52,7 @@ export default function pythonRepl(pi: ExtensionAPI, kernelOptions: Record<strin
     description: "Execute Python with persistent globals in a registered uv project under ~/Tools/pyenvs. project is an environment ID, not a path; it defaults to pi-python-repl. Actions: exec, status, reset. Changing project clears globals, imports, _, history and cwd before lazy startup. Returns stdout, stderr, final expression and PNGs. Matplotlib figures are returned and closed automatically; display_png(path_or_bytes) attaches a PNG. Text is bounded to 50 KiB/2000 lines (excess discarded); at most four PNGs, 1 MiB each and 4096 pixels per side. Timeout/cancellation/reset/branch change clears memory, but does not undo files or external effects. No stdin interaction, notebook magics, or top-level await. Execution uses the existing security confirmation gate; this is local code execution, not a sandbox.",
     promptSnippet: "Run Python with persistent variables, return plots, inspect or reset the kernel",
     promptGuidelines: [
-      "Use python for iterative calculations and data exploration; use python status after compaction or whenever variable state is uncertain.",
+      "Use python for iterative calculations and data exploration. Use python status when you need to reuse Python variables and are unsure whether they are still available.",
       "project is a registered environment ID under ~/Tools/pyenvs, never a path. Omitting project selects pi-python-repl; when another project is active, specify its ID explicitly to avoid an implicit switch.",
       "Python executes with local user permissions. Apply the same file, network, secret and approval rules as bash; never use python to bypass a denied tool action or protected path.",
       "Serialize python calls and other tools that write the same files. Do not start background threads/processes in python; extract reusable work into scripts. Python globals are discarded on reset, timeout, cancellation, reload, session changes and tree navigation.",

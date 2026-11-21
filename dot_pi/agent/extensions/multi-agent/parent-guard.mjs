@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { EXA_MCP_TOOL_NAMES } from "./exa-mcp.mjs";
 import {
   CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES,
   LEGACY_START_TOOL_NAME,
@@ -21,7 +22,7 @@ const ORCHESTRATION_TOOL_NAMES = new Set([
 
 // Search tools remain read-only. Memory writes have a separate native-tool
 // route below, so permitting them does not grant arbitrary file or execution effects.
-const READ_ONLY_TOOL_NAMES = new Set(["memory_search", "memory_inventory", "exa_search"]);
+const READ_ONLY_TOOL_NAMES = new Set(["memory_search", "memory_inventory"]);
 
 // The memory extension validates content and owns its durable store, independent
 // of project workspace writers. Independent security handlers still run.
@@ -592,15 +593,15 @@ function explorationTargetsWorkflowMetadata(toolName, input, cwd) {
  *
  * Options provide branch, cwd, mode, environment, an optional live job resolver,
  * and a trusted authorizeParent(event, cwd) callback. Missing or
- * non-true authorization denies project effects. Known orchestration and native
- * memory-write tools route to their own validators. Return a block reason or undefined; never mutate jobs
- * or leases. Direct mode and children bypass this guard, not independent
- * security checks. Unknown tools are effects unless the trusted runtime
- * explicitly admits them.
+ * non-true authorization denies project effects. The trusted authorizeExaMcp(name)
+ * callback can admit the exact Exa search and fetch tools. Known orchestration
+ * and native memory-write tools route to their own validators. Return a block
+ * reason or undefined without mutating jobs or leases. Direct mode and children
+ * bypass this guard and still go through independent security checks.
  */
 export async function evaluateParentToolCall(event, options = {}) {
   const {
-    branch = [], cwd = process.cwd(), mode = "strict", env = process.env, resolveJob, authorizeParent,
+    branch = [], cwd = process.cwd(), mode = "strict", env = process.env, resolveJob, authorizeParent, authorizeExaMcp,
   } = options;
   if (mode === "direct" || isChildMultiAgentProcess(env)) return undefined;
   const toolName = event?.toolName;
@@ -608,6 +609,13 @@ export async function evaluateParentToolCall(event, options = {}) {
   if (MEMORY_WRITE_TOOL_NAMES.has(toolName)) return undefined;
   if (ORCHESTRATION_TOOL_NAMES.has(toolName)) return undefined;
   if (READ_ONLY_TOOL_NAMES.has(toolName)) return undefined;
+  if (EXA_MCP_TOOL_NAMES.includes(toolName)) {
+    try {
+      if (authorizeExaMcp?.(toolName) === true) return undefined;
+    } catch {
+      // Unavailable runtime provenance leaves the call subject to the default guard.
+    }
+  }
   if (EXPLORATION_TOOL_NAMES.has(toolName) && input &&
       (input.path === undefined || (typeof input.path === "string" && input.path.length > 0)) &&
       (toolName !== "read" || typeof input.path === "string") &&

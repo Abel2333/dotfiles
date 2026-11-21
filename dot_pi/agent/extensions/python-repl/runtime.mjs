@@ -1,74 +1,15 @@
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
-import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_PROJECT_ID, PROJECT_REGISTRY, PROJECT_ROOT, describeProject, interpreterState } from "./projects.mjs";
+
+export { DEFAULT_PROJECT_ID, PROJECT_REGISTRY, PROJECT_ROOT, describeProject, projectRootForHome, pythonProjectHome } from "./projects.mjs";
 
 const MAX_STREAM_BYTES = 24 * 1024;
 const MAX_FRAME_BYTES = 6 * 1024 * 1024;
 const MAX_COMMAND_BYTES = 100_000;
 const WORKER = fileURLToPath(new URL("./kernel.py", import.meta.url));
-
-/** Default registered project ID selected when callers omit `project`. */
-export const DEFAULT_PROJECT_ID = "pi-python-repl";
-
-/**
- * Return the home used by both the runtime and security display/audit logic.
- * PI_SECURITY_POLICY_HOME preserves the parent user's policy root in delegated
- * environments whose HOME may differ.
- * @param {Record<string, string | undefined>} environment Process environment that may carry the parent policy home.
- * @returns {string} The selected user home directory.
- */
-export function pythonProjectHome(environment = process.env) {
-  const configured = environment?.PI_SECURITY_POLICY_HOME;
-  return typeof configured === "string" && configured ? configured : homedir();
-}
-
-/** Canonical root that contains every production Python uv project. */
-export const PROJECT_ROOT = projectRootForHome(pythonProjectHome());
-
-/**
- * Map trusted project IDs to one fixed child directory below PROJECT_ROOT.
- * Tool input can select only these IDs; it can never provide a filesystem path.
- */
-export const PROJECT_REGISTRY = Object.freeze({
-  [DEFAULT_PROJECT_ID]: DEFAULT_PROJECT_ID,
-});
-
-const SAFE_PROJECT_ID = /^[A-Za-z0-9_-]+$/;
-
-function pathInside(root, candidate) {
-  const child = relative(root, candidate);
-  return child === "" || (!child.startsWith(`..${sep}`) && child !== ".." && !isAbsolute(child));
-}
-
-function canonicalPath(candidate) {
-  try {
-    return realpathSync(candidate);
-  } catch {
-    return resolve(candidate);
-  }
-}
-
-function interpreterState(projectPath) {
-  const venv = join(projectPath, ".venv");
-  const bin = join(venv, "bin");
-  const python = join(bin, "python");
-  try {
-    const resolvedVenv = realpathSync(venv);
-    const resolvedBin = realpathSync(bin);
-    if (!pathInside(projectPath, resolvedVenv) || !pathInside(resolvedVenv, resolvedBin)) {
-      return { python, ready: false };
-    }
-    const resolvedPython = realpathSync(python);
-    const details = statSync(resolvedPython);
-    accessSync(resolvedPython, constants.X_OK);
-    return { python, ready: details.isFile() };
-  } catch {
-    return { python, ready: false };
-  }
-}
 
 function assertReady(project) {
   const current = interpreterState(project.path);
@@ -90,89 +31,6 @@ function cancellationAfterProjectReset(previous, target, selected) {
 
 function cancellationAfterProjectChange(project) {
   return `Python execution cancelled after selecting project ${JSON.stringify(project)}; Python memory cleared; code was not replayed. Files and external effects are not undone.`;
-}
-
-function registryHas(registry, id) {
-  if (registry instanceof Map) return registry.has(id);
-  return registry !== null && typeof registry === "object" && Object.prototype.hasOwnProperty.call(registry, id);
-}
-
-function registryValue(registry, id) {
-  return registry instanceof Map ? registry.get(id) : registry[id];
-}
-
-function registryIds(registry) {
-  return registry instanceof Map ? [...registry.keys()] : Object.keys(registry ?? {});
-}
-
-function validateProjectId(projectId) {
-  if (typeof projectId !== "string" || !SAFE_PROJECT_ID.test(projectId) || projectId.includes("..")) {
-    throw new Error(`Invalid Python project ID ${JSON.stringify(projectId)}; use a registered ID under ~/Tools/pyenvs.`);
-  }
-}
-
-function validateRegistryEntry(projectId, entry) {
-  if (
-    typeof entry !== "string" ||
-    !entry ||
-    isAbsolute(entry) ||
-    entry.includes("/") ||
-    entry.includes("\\") ||
-    entry.includes("..") ||
-    !SAFE_PROJECT_ID.test(entry)
-  ) {
-    throw new Error(`Invalid registry path for Python project ID ${JSON.stringify(projectId)}.`);
-  }
-}
-
-/**
- * Return the fixed Python project root for a user home directory.
- *
- * @param {string} home User home directory.
- * @returns {string} The permitted uv project root.
- */
-export function projectRootForHome(home = homedir()) {
-  if (typeof home !== "string" || !home) throw new Error("Python project home must be a nonempty path.");
-  return resolve(home, "Tools", "pyenvs");
-}
-
-/**
- * Resolve one registered Python project without scanning the filesystem.
- *
- * @param {string} projectId Registered environment ID.
- * @param {{ registry?: object|Map, projectsRoot?: string, root?: string, home?: string }} options Registry and root overrides used by deterministic callers.
- * @returns {{ id: string, path: string, python: string, ready: boolean }} Normalized project metadata.
- * @throws {Error} If the ID, registry entry, or root boundary is invalid.
- */
-export function describeProject(projectId = DEFAULT_PROJECT_ID, options = {}) {
-  validateProjectId(projectId);
-  const registry = options.registry ?? PROJECT_REGISTRY;
-  if (!registryHas(registry, projectId)) {
-    const registered = registryIds(registry).join(", ") || "none";
-    throw new Error(`Unknown Python project ID ${JSON.stringify(projectId)}; registered IDs: ${registered}.`);
-  }
-  const entry = registryValue(registry, projectId);
-  validateRegistryEntry(projectId, entry);
-
-  const configuredRoot = options.projectsRoot ?? options.root ?? projectRootForHome(options.home ?? pythonProjectHome());
-  if (typeof configuredRoot !== "string" || !configuredRoot) throw new Error("Python project root must be a nonempty path.");
-  const root = canonicalPath(resolve(configuredRoot));
-  const candidate = resolve(root, entry);
-  if (!pathInside(root, candidate)) {
-    throw new Error(`Python project ID ${JSON.stringify(projectId)} resolves outside ~/Tools/pyenvs.`);
-  }
-  const projectPath = canonicalPath(candidate);
-  if (!pathInside(root, projectPath)) {
-    throw new Error(`Python project ID ${JSON.stringify(projectId)} resolves outside ~/Tools/pyenvs.`);
-  }
-  const python = join(projectPath, ".venv", "bin", "python");
-  const environment = interpreterState(projectPath);
-  return {
-    id: projectId,
-    path: projectPath,
-    python,
-    ready: environment.ready,
-  };
 }
 
 function busyError() {

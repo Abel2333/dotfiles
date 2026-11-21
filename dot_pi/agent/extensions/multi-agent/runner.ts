@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { EXA_MCP_TOOL_NAMES, roleCanUseExaMcp } from "./exa-mcp.mjs";
 import { truncateUtf8 } from "./limits.mjs";
 import { validatePlanGrant, writePlanGrantContext } from "./plan-execution.mjs";
 import {
@@ -60,6 +61,7 @@ function toolsFor(task: DelegatedTask): string[] {
   if (task.agent === "reviewer") {
     return ["read", "grep", "find", "ls", "bash", "subagent_metrics"];
   }
+  const searchTools = roleCanUseExaMcp(task.agent) ? EXA_MCP_TOOL_NAMES : [];
   if (task.workspace === "research") {
     return [
       "read",
@@ -67,7 +69,7 @@ function toolsFor(task: DelegatedTask): string[] {
       "find",
       "ls",
       "bash",
-      "exa_search",
+      ...searchTools,
       "subagent_metrics",
     ];
   }
@@ -79,7 +81,7 @@ function toolsFor(task: DelegatedTask): string[] {
     "bash",
     "edit",
     "write",
-    "exa_search",
+    ...searchTools,
     "subagent_metrics",
   ];
 }
@@ -260,6 +262,8 @@ export async function prepareAgentLaunch(options: {
     "--model",
     followup?.modelId ?? model,
     ...(task.thinking ? ["--thinking", task.thinking] : []),
+    // Pi connects configured servers even when the tool list hides their tools.
+    ...(roleCanUseExaMcp(task.agent) ? [] : ["--no-mcp"]),
     "--tools",
     toolsFor(task).join(","),
     "--exclude-tools",

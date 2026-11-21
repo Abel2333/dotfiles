@@ -9,10 +9,8 @@ export const GOAL_ENTRY_TYPE = "multi-agent-goal";
 export const GOAL_STATE_VERSION = 1;
 export const GOAL_BINDING_VERSION = 1;
 
-const GOAL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
-const REQUIREMENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
-const EVIDENCE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
-const JOB_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+/** Match the common ASCII syntax of goal, requirement, evidence, and job IDs. */
+export const GOAL_IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const GOAL_STATUSES = new Set(["active", "completed", "abandoned"]);
 const REQUIREMENT_STATUSES = new Set(["pending", "satisfied"]);
 const DISPOSITIONS = new Set(["accepted", "rejected", "superseded"]);
@@ -79,9 +77,9 @@ function optionalText(value, label, maxBytes) {
   return requiredText(value, label, maxBytes);
 }
 
-function stableId(value, label, pattern, maxBytes) {
+function stableId(value, label, maxBytes) {
   const id = requiredText(value, label, maxBytes);
-  if (!pattern.test(id)) {
+  if (!GOAL_IDENTIFIER_PATTERN.test(id)) {
     throw new Error(
       `${label} must use letters, digits, '.', '_', ':', or '-' and cannot start with punctuation`,
     );
@@ -144,12 +142,7 @@ function normalizeRequirementIds(value, label, minimum = 1, maximum = GOAL_LIMIT
   }
   return uniqueIds(
     value.map((item, index) =>
-      stableId(
-        item,
-        `${label}[${index}]`,
-        REQUIREMENT_ID_PATTERN,
-        GOAL_LIMITS.requirementIdBytes,
-      ),
+      stableId(item, `${label}[${index}]`, GOAL_LIMITS.requirementIdBytes),
     ),
     label,
   );
@@ -165,7 +158,7 @@ function normalizeEvidenceIds(value, label, minimum = 0, maximum = GOAL_LIMITS.e
   }
   return uniqueIds(
     value.map((item, index) =>
-      stableId(item, `${label}[${index}]`, EVIDENCE_ID_PATTERN, GOAL_LIMITS.evidenceIdBytes),
+      stableId(item, `${label}[${index}]`, GOAL_LIMITS.evidenceIdBytes),
     ),
     label,
   );
@@ -184,12 +177,7 @@ function normalizeRequirements(
   const requirements = value.map((candidate, index) => {
     const item = object(candidate, `${label}[${index}]`);
     return {
-      id: stableId(
-        item.id,
-        `${label}[${index}].id`,
-        REQUIREMENT_ID_PATTERN,
-        GOAL_LIMITS.requirementIdBytes,
-      ),
+      id: stableId(item.id, `${label}[${index}].id`, GOAL_LIMITS.requirementIdBytes),
       description: requiredText(
         item.description,
         `${label}[${index}].description`,
@@ -333,12 +321,7 @@ function normalizeEvidenceRecord(value, state, options) {
   }
   const id = evidence.id === undefined
     ? nextEvidenceId(state)
-    : stableId(
-        evidence.id,
-        "goal evidence ID",
-        EVIDENCE_ID_PATTERN,
-        GOAL_LIMITS.evidenceIdBytes,
-      );
+    : stableId(evidence.id, "goal evidence ID", GOAL_LIMITS.evidenceIdBytes);
   if (state.evidence.some((item) => item.id === id)) {
     throw new Error(`Goal evidence ID already exists: ${id}`);
   }
@@ -363,12 +346,7 @@ function normalizeEvidenceRecord(value, state, options) {
     recordedAt: nowIso(options),
   };
   if (jobBinding) {
-    normalized.jobId = stableId(
-      evidence.jobId,
-      "goal evidence jobId",
-      JOB_ID_PATTERN,
-      128,
-    );
+    normalized.jobId = stableId(evidence.jobId, "goal evidence jobId", 128);
     normalized.dispatchedRevision = jobBinding.goalRevision;
     if (acceptance === "reaccept") {
       normalized.revalidatedFromRevision = jobBinding.goalRevision;
@@ -414,12 +392,7 @@ function normalizeEvidence(value) {
       throw new Error(`goal evidence[${index}].kind must be direct or delegated`);
     }
     const normalized = {
-      id: stableId(
-        item.id,
-        `goal evidence[${index}].id`,
-        EVIDENCE_ID_PATTERN,
-        GOAL_LIMITS.evidenceIdBytes,
-      ),
+      id: stableId(item.id, `goal evidence[${index}].id`, GOAL_LIMITS.evidenceIdBytes),
       kind,
       requirementIds: normalizeRequirementIds(
         item.requirementIds,
@@ -442,12 +415,7 @@ function normalizeEvidence(value) {
       recordedAt: timestamp(item.recordedAt, `goal evidence[${index}].recordedAt`),
     };
     if (kind === "delegated") {
-      normalized.jobId = stableId(
-        item.jobId,
-        `goal evidence[${index}].jobId`,
-        JOB_ID_PATTERN,
-        128,
-      );
+      normalized.jobId = stableId(item.jobId, `goal evidence[${index}].jobId`, 128);
       normalized.dispatchedRevision = positiveInteger(
         item.dispatchedRevision,
         `goal evidence[${index}].dispatchedRevision`,
@@ -473,7 +441,7 @@ function normalizeRelatedJobs(value) {
   const jobs = value.map((candidate, index) => {
     const item = object(candidate, `goal relatedJobs[${index}]`);
     return {
-      jobId: stableId(item.jobId, `goal relatedJobs[${index}].jobId`, JOB_ID_PATTERN, 128),
+      jobId: stableId(item.jobId, `goal relatedJobs[${index}].jobId`, 128),
       dispatchedRevision: positiveInteger(
         item.dispatchedRevision,
         `goal relatedJobs[${index}].dispatchedRevision`,
@@ -497,7 +465,7 @@ function normalizeDispositions(value) {
   const records = value.map((candidate, index) => {
     const item = object(candidate, `goal dispositions[${index}]`);
     return {
-      jobId: stableId(item.jobId, `goal dispositions[${index}].jobId`, JOB_ID_PATTERN, 128),
+      jobId: stableId(item.jobId, `goal dispositions[${index}].jobId`, 128),
       disposition: normalizeDisposition(item.disposition),
       recordedRevision: positiveInteger(
         item.recordedRevision,
@@ -540,7 +508,7 @@ export function validateGoalBinding(value) {
       }
       return GOAL_BINDING_VERSION;
     })(),
-    goalId: stableId(input.goalId, "goal binding goalId", GOAL_ID_PATTERN, GOAL_LIMITS.goalIdBytes),
+    goalId: stableId(input.goalId, "goal binding goalId", GOAL_LIMITS.goalIdBytes),
     goalRevision: positiveInteger(input.goalRevision, "goal binding goalRevision"),
     requirementIds: normalizeRequirementIds(
       input.requirementIds,
@@ -671,7 +639,7 @@ export function validateGoalSnapshot(value) {
 
   const normalized = {
     version: GOAL_STATE_VERSION,
-    goalId: stableId(input.goalId, "goal ID", GOAL_ID_PATTERN, GOAL_LIMITS.goalIdBytes),
+    goalId: stableId(input.goalId, "goal ID", GOAL_LIMITS.goalIdBytes),
     revision,
     status: input.status,
     ...definition,
@@ -769,7 +737,7 @@ export function createGoal(input, options = {}) {
   const requestedId = value.goalId;
   const goalId = requestedId === undefined
     ? `goal-${(options.createId ?? randomUUID)()}`
-    : stableId(requestedId, "goal ID", GOAL_ID_PATTERN, GOAL_LIMITS.goalIdBytes);
+    : stableId(requestedId, "goal ID", GOAL_LIMITS.goalIdBytes);
   return {
     version: GOAL_STATE_VERSION,
     goalId,
@@ -881,7 +849,7 @@ export function recordGoal(state, input, options = {}) {
   }
   const jobId = value.jobId === undefined
     ? undefined
-    : stableId(value.jobId, "goal jobId", JOB_ID_PATTERN, 128);
+    : stableId(value.jobId, "goal jobId", 128);
   if ((hasDisposition || options.jobBinding) && !jobId) {
     throw new Error("goal jobId is required when recording a disposition or delegated evidence");
   }
@@ -994,7 +962,7 @@ export function attachGoalJob(state, jobId, binding, options = {}) {
   const now = nowIso(options);
   const next = clone(state);
   const related = {
-    jobId: stableId(jobId, "goal jobId", JOB_ID_PATTERN, 128),
+    jobId: stableId(jobId, "goal jobId", 128),
     dispatchedRevision: normalizedBinding.goalRevision,
     requirementIds: normalizedBinding.requirementIds,
     recordedAt: now,

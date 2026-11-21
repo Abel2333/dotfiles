@@ -67,7 +67,8 @@
   stay parent-only; shell and Python execution is not a file sandbox.
 - Git commands require explicit execute authorization; they are not read-only
   because Git configuration, fsmonitor and external conversion can run
-  programs. Verified `memory_search` and `exa_search` remain read-only;
+  programs. Verified `memory_search` and official Exa MCP search and fetch
+  calls remain read-only.
   `memory_save` is available in strict mode through the memory extension's own
   content and safety validation. It remains a durable write, not a read-only tool,
   and needs no project file/execute grant. Other effects still require authorization.

@@ -6,7 +6,7 @@ explicitly registered uv project below `~/Tools/pyenvs`.
 
 ## Environment registry
 
-`runtime.mjs` contains the allowlisted registry. The default entry is:
+`projects.mjs` contains the allowlisted registry. The default entry is:
 
 ```js
 {
@@ -27,21 +27,13 @@ The runtime and security gate use the same project root: when
 otherwise both use the current user's home directory. This keeps the path in a
 confirmation or audit record equal to the path the runtime will select.
 
-## Gate/runtime source pair
+## Shared project catalog
 
-`extensions/security/gate.ts` consumes `DEFAULT_PROJECT_ID`, `describeProject`,
-`PROJECT_ROOT`, and `pythonProjectHome` from this runtime. The managed source
-owns that gate, `security/python-runtime-contract.mjs`, and `runtime.mjs` as one
-paired delivery. Gate registration checks those exports before it installs tool
-handlers, so a mixed source pair fails with a bounded diagnostic instead of
-reaching an unusable Python interface.
-
-This source check does not copy, patch, or reload an installed runtime. Verify a
-source pair offline before a separately reviewed runtime rollout:
-
-```nu
-with-env { PI_OFFLINE: "1", TMPDIR: "/tmp" } { node --test --test-concurrency=1 dot_pi/agent/extensions/security/test/gate.test.mjs }
-```
+`projects.mjs` owns project resolution for both the REPL runtime and security
+approval. The gate loads the catalog for a matching Python `exec` call. When the
+catalog is missing or incompatible, the gate records the decision and refuses
+that execution. Generic tool rules and session guards register independently of
+the worker and project catalog.
 
 To use another environment, add its fixed child directory to the registry,
 prepare that uv project manually, and reload the extension. There is no
@@ -178,20 +170,19 @@ Delegated agents cannot execute Python in this version. The security gate
 rejects delegated `python` / `exec` before creating an approval request, so
 there is no parent-mediated Python approval and no truncated Python approval
 record to approve. Other tools keep their existing bounded approval-display
-contract, whose input digest still binds the complete tool input. The parent
-guard keeps `python` under the same workflow restrictions as arbitrary
-execution because an uv environment isolates packages but does not sandbox
-files or network access. Separate normal Pi processes have separate kernels.
+contract, whose input digest still binds the complete tool input. In strict
+mode, the parent guard applies shared-workspace conflict checks to Python.
+Once a conflict clears, parent `exec` calls still go through the independent
+confirmation rule. An uv environment isolates packages, and the code executes
+with local file and network permissions. Separate Pi processes have separate
+kernels.
 
 ## Verify and troubleshoot
 
-Run the installed tests without network calls:
-
-```nu
-node --test ~/.pi/agent/extensions/python-repl/test/runtime.test.mjs ~/.pi/agent/extensions/python-repl/test/extension.test.mjs
-node --test ~/.pi/agent/extensions/security/test/gate.test.mjs ~/.pi/agent/extensions/security/test/approval.test.mjs
-node --test ~/.pi/agent/extensions/multi-agent/test/parent-guard.test.mjs
-```
+After reloading Pi, use `python status` to inspect the selected project ID,
+normalized path, and environment readiness. On a parent `exec` call, check the
+project path and complete source in the approval dialog. Decline the request
+to cancel the call.
 
 For a missing-environment error, prepare the registered project manually as
 shown above. Do not expect the tool to install dependencies. A crash or

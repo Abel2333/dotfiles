@@ -12,8 +12,10 @@ import {
 import { Container, Markdown, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { ApprovalRequest } from "../security/approval";
+import { confirmApproval } from "../security/approval-dialog";
 import { writeLog } from "../security/logger";
 import { findAgent } from "./agents";
+import { captureExaMcpAdmission } from "./exa-mcp.mjs";
 import {
   collectBranchDelegation,
   evaluateParentToolCall,
@@ -74,7 +76,6 @@ import {
   sendJobMessage,
   hasActiveFeasibilityJob,
   listJobSnapshots,
-  collectGrantJobs,
   inspectGrantJobs,
   stopGrantJobs,
   releaseUnstartedLease,
@@ -83,6 +84,7 @@ import {
   startJob,
   observeJobs,
 } from "./jobs";
+import { createLaunchHandoff } from "./launch-handoff";
 import { assertResumeLaunchLeases } from "./resume";
 import { procStartToken, acquireLease, releaseLease, readLeaseRecord, inspectLeaseOwner } from "./lease.mjs";
 import { createPlanGrant } from "./plan-execution.mjs";
@@ -1065,18 +1067,14 @@ function approvalConfirmationText(
     `Agent: ${snapshot.job.agent}`,
     `Model: ${snapshot.job.model}`,
     `Project: ${snapshot.job.sourceRoot}`,
-    "",
     `Rule: ${request.ruleName}`,
     `Tool: ${request.toolName}`,
-    ...(request.command ? [`Command: ${request.command}`] : []),
+    ...(request.command ? [`Command:\n${request.command}`] : []),
     ...(request.path ? [`Path: ${request.path}`] : []),
-    `Reason: ${request.reason}`,
-    ...(request.explanation
-      ? ["", `Worker explanation: ${request.explanation}`]
-      : []),
-    "",
+    `Reason:\n${request.reason}`,
+    ...(request.explanation ? [`Worker explanation:\n${request.explanation}`] : []),
     "Approval applies once to this exact tool call.",
-  ].join("\n");
+  ].join("\n\n");
 }
 
 async function authorizePendingJob(
@@ -1407,14 +1405,14 @@ async function resolveGoalBoundJob(
   requireCurrentRequirements = false,
 ): Promise<{ snapshot: JobSnapshot; binding: GoalBinding }> {
   if (!jobId) {
-    throw new Error("request jobId is required for a delegated disposition or delegated evidence record");
+    throw new Error("request jobId is required for a delegated disposition or delegated evidence record. Omit disposition or use null for direct evidence.");
   }
   const delegation = collectBranchDelegation(branch);
   const ownedJobIds = Array.from(delegation.startedJobIds ?? []) as string[];
   const matches = ownedJobIds.filter((ownedId) => ownedId.startsWith(jobId));
   if (matches.length === 0) {
     throw new Error(
-      `request jobId ${jobId} is not owned by this branch's retained subagent start result`,
+      `request jobId ${jobId} is not owned by this branch's retained subagent start result. Use a job ID or unique prefix from a bound launch on this branch.`,
     );
   }
   if (matches.length > 1) {
@@ -1512,6 +1510,7 @@ export function createMultiAgent(
     ...startupOverrides,
   };
   let parentMode: "strict" | "direct" = "strict";
+  let admitExaMcp: ReturnType<typeof captureExaMcpAdmission> | undefined;
   const explorationBudget: { marker?: string; used: number } = { used: 0 };
   const goalReminderFallbackTurns = resolveFallbackModelTurns();
   const goalReminders = new GoalReminderController({
@@ -1683,9 +1682,23 @@ export function createMultiAgent(
     storeDir: grantStore(),
     confirm: async (scope: any, options: { signal?: AbortSignal }) => {
       if (!ctx?.hasUI || options.signal?.aborted || (ready && !ready())) return false;
-      const summary = `${scope.title} (${scope.workId}, revision ${scope.scopeRevision})\n${scope.kind === "plan" ? `${scope.planPath}\n` : ""}${scope.objective}\nConstraints: ${scope.constraints.join("; ") || "none"}\nVerify: ${scope.verification.join("; ")}\nWorkspaces: ${scope.workspacePolicy.join(", ")}\nWrite: ${scope.writeScopes.map((s: any) => `${s.type}:${s.path}`).join(", ") || "none"}\nDeploy: ${scope.deploymentTargets.map((s: any) => `${s.type}:${s.path}`).join(", ") || "none"}`;
-      const choice = await ctx.ui.select(summary, ["Cancel", "Approve"]);
-      return choice === "Approve" && !options.signal?.aborted && (!ready || ready());
+      const previewList = (items: string[]) =>
+        items.length ? items.map((item) => `- ${item}`).join("\n") : "none";
+      const summary = [
+        `${scope.title} (${scope.workId}, revision ${scope.scopeRevision})`,
+        ...(scope.kind === "plan" ? [`Plan: ${scope.planPath}`] : []),
+        `Objective:\n${scope.objective}`,
+        `Constraints:\n${previewList(scope.constraints)}`,
+        `Verify:\n${previewList(scope.verification)}`,
+        `Workspaces: ${scope.workspacePolicy.join(", ")}`,
+        `Write:\n${previewList(scope.writeScopes.map((s: any) => `${s.type}: ${s.path}`))}`,
+        `Deploy:\n${previewList(scope.deploymentTargets.map((s: any) => `${s.type}: ${s.path}`))}`,
+      ].join("\n\n");
+      const approved = await confirmApproval(ctx, "Authorize implementation scope?", summary, {
+        signal: options.signal,
+        choices: ["Cancel", "Approve"],
+      });
+      return approved && !options.signal?.aborted && (!ready || ready());
     },
   });
   const selectedGrant = async (ctx: ExtensionContext, workspace = "project") => {
@@ -1858,6 +1871,7 @@ export function createMultiAgent(
     ensureParentTask(ctx);
   });
   pi.on("session_start", (_event, ctx) => {
+    admitExaMcp = captureExaMcpAdmission(pi, getAgentDir(), ctx);
     invalidateOperation();
     armGoalRecovery(ctx, true, "session recovery");
   });
@@ -1876,6 +1890,7 @@ export function createMultiAgent(
     invalidateGoalBranch(ctx);
   });
   pi.on("session_shutdown", async (_event, ctx) => {
+    admitExaMcp = undefined;
     const task = parentTasks.task();
     const result = await parentTasks.stop("session shutdown");
     if (task && parentTasks.hasOwnedWork(task)) parentTaskView.finish(ctx, task, result);
@@ -2079,6 +2094,7 @@ export function createMultiAgent(
       cwd: ctx.cwd,
       mode: parentMode,
       resolveJob: resolveParentGuardJob,
+      authorizeExaMcp: (name: string) => admitExaMcp?.(name, ctx),
       authorizeParent: async (event: any, cwd: string) => {
         try {
           const active = await selectedGrant(ctx);
@@ -2306,7 +2322,7 @@ export function createMultiAgent(
         "Create one explicit branch-local goal with a complete root definition.",
       promptSnippet: "Create an explicit branch-local goal",
       promptGuidelines: [
-        "Use agent_goal_set with the root objective, constraints, and requirements for a new goal.",
+        "Use agent_goal_set with the root objective, constraints, and requirements for a new goal. Omit goalId or use null to generate a new ID.",
         "A goal operation never launches or manages a child job; subagent remains the lifecycle tool.",
       ],
     },
@@ -2326,7 +2342,7 @@ export function createMultiAgent(
         "Record direct evidence or a current-revision terminal delegated result.",
       promptSnippet: "Record explicit accepted goal evidence",
       promptGuidelines: [
-        "Use agent_goal_record for direct evidence or a current-revision terminal delegated result.",
+        "For direct evidence in agent_goal_record, omit jobId and disposition or use null for both. For a delegated result, copy the terminal job's ID from a bound launch on the current branch.",
         "A completed runtime job is not accepted evidence until this explicit parent action.",
       ],
     },
@@ -2490,7 +2506,7 @@ export function createMultiAgent(
       }
       const model = resolveModel(task, config.model, ctx.model);
       await confirmWorktree(task, ctx.cwd, ctx.hasUI, (title, message) =>
-        ctx.ui.confirm(title, message),
+        confirmApproval(ctx, title, message, { signal }),
       );
       let authorizationRoot: string | undefined;
       let authorizationPlan: string | undefined;
@@ -2564,7 +2580,7 @@ export function createMultiAgent(
       let workspace: PreparedWorkspace | undefined;
       let feasibilityLease: LeaseHandle | undefined;
       let implementerLeases: LeaseHandle[] | undefined;
-      let startInvoked = false;
+      const handoff = createLaunchHandoff(startup);
       const currentAuthorization = (prepared: boolean) => {
         const finalBinding = shape.bound
           ? (() => {
@@ -2637,8 +2653,7 @@ export function createMultiAgent(
           );
         }
 
-        startInvoked = true;
-        const snapshot = await startup.startJob({
+        const snapshot = await handoff.start({
           id: jobId,
           config: item.config,
           task: dispatchedTask,
@@ -2693,27 +2708,18 @@ export function createMultiAgent(
           taskAuthorization.discard(item.authorizationTicket);
         }
         parentTasks.releasePending(item.parentToken);
-        if (!startInvoked) {
-          for (const release of [
-            () => startup.releasePreparedWorkspaceLease(workspace),
-            () => startup.releaseUnstartedLeases(implementerLeases),
-            () => startup.releaseUnstartedLease(feasibilityLease),
-          ]) {
-            try {
-              await release();
-            } catch (releaseError) {
-              failures.push(
-                `${item.task.agent}: lease release failed: ${releaseError instanceof Error ? releaseError.message : String(releaseError)}`,
-              );
-            }
-          }
+        const releaseErrors = await handoff.releaseIfUnstarted({ workspace, implementerLeases, feasibilityLease });
+        for (const releaseError of releaseErrors) {
+          failures.push(
+            `${item.task.agent}: lease release failed: ${releaseError instanceof Error ? releaseError.message : String(releaseError)}`,
+          );
         }
         if (workspace?.record) {
           const owner = await startup.findJobUsingWorkspace(workspace.record.id);
           if (!owner) {
             try {
               await startup.cleanupWorkspace(workspace.record.id, {
-                canRecoverLease: async () => !startInvoked,
+                canRecoverLease: async () => !handoff.handedOff,
               });
             } catch (cleanupError) {
               const cleanupReason = cleanupError instanceof Error
@@ -3026,7 +3032,7 @@ export function createMultiAgent(
         let workspace: PreparedWorkspace | undefined;
         let feasibilityLease: LeaseHandle | undefined;
         let implementerLeases: LeaseHandle[] | undefined;
-        let startInvoked = false;
+        const handoff = createLaunchHandoff(startup);
         let dispatchError: unknown;
         const checkCurrent = async () => {
           const current = await readSource(id);
@@ -3071,8 +3077,7 @@ export function createMultiAgent(
             : await borrowResumeWorkspace(source.snapshot.job, jobId, signal);
           if (task.agent === "implementer") implementerLeases = await startup.acquireImplementerLeases(workspace.writableRoot!, jobId, signal, 0, true);
           else if (task.workspace === "worktree") implementerLeases = [await acquireResumeWorktreeLease(workspace.writableRoot!, jobId, signal)];
-          startInvoked = true;
-          const snapshot = await startup.startJob({ id: jobId, config, task: dispatchedTask,
+          const snapshot = await handoff.start({ id: jobId, config, task: dispatchedTask,
             model: source.model, workspace, feasibilityLease, implementerLeases, guardPath: GUARD_PATH,
             parentOwner: parentOwner(ctx), planGrant: planGrantFor(authorizationTicket, workspace),
             ...(followup ? { followup: source } : { resume: source }), beforeDispatch });
@@ -3088,16 +3093,11 @@ export function createMultiAgent(
           return { content: [{ type: "text" as const, text: `Created ${followup ? "follow-up" : "resumed execution"} of ${id}: ${snapshotLine(snapshot)}` }],
             details: details("start", [snapshot], { notes }) };
         } finally {
-          // startJob owns release after invocation, including retained startup failures.
-          // A borrowed workspace is never passed to cleanupWorkspace on either path.
+          // Borrowed workspaces are retained even when preparation fails.
           if (authorizationTicket) taskAuthorization.discard(authorizationTicket);
-          if (!startInvoked) {
+          if (!handoff.handedOff) {
             parentTasks.releasePending(parentToken);
-            const errors: unknown[] = [];
-            for (const release of [() => startup.releaseUnstartedLeases(implementerLeases),
-              () => startup.releasePreparedWorkspaceLease(workspace), () => startup.releaseUnstartedLease(feasibilityLease)]) {
-              try { await release(); } catch (error) { errors.push(error); }
-            }
+            const errors = await handoff.releaseIfUnstarted({ workspace, implementerLeases, feasibilityLease });
             if (errors.length) throw new AggregateError(errors, `${operation} preparation resource release failed`);
           }
         }
@@ -3315,7 +3315,7 @@ export function createMultiAgent(
         const outcome = await authorizePendingJob(
           jobId,
           params.requestId,
-          (title, message) => ctx.ui.confirm(title, message),
+          (title, message) => confirmApproval(ctx, title, message, { signal, initialChoice: "approve" }),
         );
         const decision = outcome.approved ? "allowed" : "denied";
         return {
@@ -3755,26 +3755,6 @@ export function createMultiAgent(
     },
   });
 
-  const grantExecutionActive = (snapshot: JobSnapshot) =>
-    !TERMINAL_JOB_STATES.has(snapshot.job.state) ||
-    (snapshot.job.interruptCapability === 1 && snapshot.execution?.state !== "stopped") ||
-    snapshot.supervisorIdentity === "owned" || snapshot.supervisorIdentity === "unverified" ||
-    snapshot.childIdentity === "owned" || snapshot.childIdentity === "unverified";
-  const inspectGrantExecutions = async (key: string) => {
-    const active: JobSnapshot[] = [];
-    const unconfirmed: string[] = [];
-    for (const record of await collectGrantJobs(key)) {
-      try {
-        const snapshot = await getJobSnapshot(record.id);
-        if (grantExecutionActive(snapshot)) active.push(snapshot);
-      } catch {
-        // An unreadable associated job cannot prove closure.
-        unconfirmed.push(record.id);
-      }
-    }
-    return { active, unconfirmed };
-  };
-  const stopGrantExecutions = (key: string) => stopGrantJobs(key);
   type GrantNotice = { text: string; level: "info" | "warning" };
 
   /**
@@ -3859,9 +3839,9 @@ export function createMultiAgent(
     const scopes = record.scope.writeScopes.map((item: any) => `${item.type}:${item.path}`).join(", ") || "none";
     const targets = record.scope.deploymentTargets.map((item: any) => `${item.type}:${item.path}`).join(", ") || "none";
     if (action === "status") {
-      const executions = await inspectGrantExecutions(familyKey);
+      const executions = await inspectGrantJobs(familyKey);
       const delegation = collectBranchDelegation(ctx.sessionManager.getBranch());
-      const activeIds = executions.active.map((snapshot) => snapshot.job.id).join(", ") || "none";
+      const activeIds = executions.active.join(", ") || "none";
       notify(`${kind} ${record.scope.workId} revision ${record.scope.scopeRevision}: ${record.state}. Write: ${scopes}. Deploy: ${targets}. Associated active/unconfirmed jobs: ${activeIds}${executions.unconfirmed.length ? ` (unreadable: ${executions.unconfirmed.join(", ")})` : ""}. Branch-owned active jobs: ${delegation.activeJobs.length}; pending starts: ${delegation.pendingStarts.length}. Stop and grant completion are separate; revoke closes implementation admission and stops associated execution.`, record.state === "active" ? "info" : "warning");
       return notices;
     }
@@ -3874,7 +3854,7 @@ export function createMultiAgent(
     }
     if (action === "complete") {
       // Completion requires every associated snapshot's execution to be settled.
-      const executions = await inspectGrantExecutions(familyKey);
+      const executions = await inspectGrantJobs(familyKey);
       if (executions.active.length || executions.unconfirmed.length) {
         throw new Error("Cannot complete authorization while associated work is active or unconfirmed");
       }
@@ -3886,11 +3866,10 @@ export function createMultiAgent(
       }
       // A branch-owned implementation whose persisted grant association cannot
       // be proven stays conservative; unrelated roles and other families do not.
-      const associated = new Set(executions.active.map((snapshot) => snapshot.job.id));
       const unknown: string[] = [];
       const delegation = collectBranchDelegation(ctx.sessionManager.getBranch());
       for (const job of delegation.activeJobs) {
-        if (job.agent !== "implementer" || associated.has(job.id)) continue;
+        if (job.agent !== "implementer") continue;
         try {
           const snapshot = await getJobSnapshot(job.id);
           if (!snapshot.job.planGrant) unknown.push(job.id);
@@ -3912,7 +3891,7 @@ export function createMultiAgent(
     // untouched and keep their own pending windows.
     await manager.revoke({ key: familyKey });
     fenceFamily(familyKey);
-    const stopped = await stopGrantExecutions(familyKey);
+    const stopped = await stopGrantJobs(familyKey);
     await releaseController(familyKey);
     notify(`${kind} ${record.scope.workId} revoked. Future implementation admission is closed; stopped jobs: ${stopped.stopped.join(", ") || "none"}; unconfirmed stops: ${stopped.unconfirmed.join(", ") || "none"}. Only this grant's executions were affected.`, stopped.unconfirmed.length ? "warning" : "info");
     return notices;
@@ -4075,7 +4054,7 @@ export function createMultiAgent(
         const outcome = await authorizePendingJob(
           id,
           requestId,
-          (title, message) => ctx.ui.confirm(title, message),
+          (title, message) => confirmApproval(ctx, title, message, { initialChoice: "approve" }),
         );
         ctx.ui.notify(
           `${outcome.approved ? "Allowed" : "Denied"} request ${outcome.request.id}.`,
