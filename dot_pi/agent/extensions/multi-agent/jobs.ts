@@ -1240,7 +1240,6 @@ export async function startJob(options: {
     updatedAt: now,
     workspace: options.workspace.record,
     leases: leases.map((lease) => leaseReference(lease)) as LeaseReference[],
-    goalBinding: options.task.goalBinding,
     planGrant,
     continuation: (options.resume ?? options.followup)?.provenance,
     transport: "rpc",

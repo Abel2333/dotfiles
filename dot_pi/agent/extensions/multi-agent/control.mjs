@@ -71,7 +71,7 @@ export function assertAdmission(dir, signal, required = false) {
   if (control && control.admission !== "open") throw new Error("Job stop gate is closed");
 }
 
-/** Persist an idempotent interrupt request. Authorization runs at the same commit boundary; no goal revision is required. */
+/** Persist an idempotent interrupt request with authorization checked at the commit boundary. */
 export async function requestInterrupt(dir, authorize = () => {}) {
   return withControl(dir, control => {
     if (!control) throw new Error("Legacy job has no cooperative interrupt capability; use explicit abort");

@@ -24,39 +24,8 @@ import {
 } from "./parent-guard.mjs";
 import { createPlanAuthorization, validateAuthorizationPath } from "./plan-authorization.mjs";
 import { createTaskAuthorization } from "./task-authorization.mjs";
-import {
-  BranchGoalStore,
-  abandonGoal,
-  attachGoalJob,
-  bindGoalDispatch,
-  completeGoal,
-  createGoal,
-  goalIdExistsInLineage,
-  pendingRequirementIds,
-  recordGoal,
-  requirementsSatisfied,
-  reviseGoal,
-  validateGoalBinding,
-} from "./goal-state.mjs";
-import {
-  AgentGoalOperationSchemas,
-  GOAL_OPERATIONS,
-  prepareAgentGoalArguments,
-} from "./goal-request";
-import {
-  GOAL_BINDING_LIMITS,
-} from "./goal-binding.mjs";
-import {
-  GOAL_TOOL_NAMES,
-  START_TOOL_NAMES,
-  goalToolOperation,
-} from "./startup-contract.mjs";
-import {
-  GOAL_REMINDER_CUSTOM_TYPE,
-  GoalReminderController,
-  removeGoalReminderMessages,
-  resolveFallbackModelTurns,
-} from "./goal-reminder.mjs";
+import { START_TOOL_NAMES } from "./startup-contract.mjs";
+import { createBranchFence, removeRetiredGoalReminders } from "./branch-fence.mjs";
 import {
   abortJob,
   interruptJob,
@@ -68,7 +37,6 @@ import {
   findJobUsingWorkspace,
   getJobResult,
   getJobSnapshot,
-  getJobSnapshotReadOnly,
   readFollowupSource,
   readResumeSource,
   acquireResumeWorktreeLease,
@@ -139,7 +107,6 @@ import type {
   AgentConfig,
   AgentName,
   DelegatedTask,
-  GoalBinding,
   JobObservation,
   JobSnapshot,
   JobState,
@@ -335,46 +302,6 @@ const LifecycleActionSchema = StringEnum(LIFECYCLE_ACTIONS, {
   description:
     "status, wait, wait_many, result, abort, list, authorize, or stats. Launch uses a dedicated fresh startup or source-owned follow-up tool.",
 });
-const GoalBindingSchema = Type.Object({
-  expectedRevision: Type.Integer({
-    minimum: 1,
-    description: "Current goal revision expected at dispatch; prevents binding a stale assignment.",
-  }),
-  requirementIds: Type.Array(Type.String({ minLength: 1, maxLength: 96 }), {
-    minItems: 1,
-    maxItems: GOAL_BINDING_LIMITS.requirementIds,
-  }),
-  assignment: Type.String({
-    minLength: 1,
-    maxLength: GOAL_BINDING_LIMITS.assignmentCodePoints,
-    description:
-      "Concise child-owned assignment, up to 1024 Unicode code points and 4096 UTF-8 bytes. The full task remains in the frozen runtime context file.",
-  }),
-  constraints: Type.Array(
-    Type.String({
-      minLength: 1,
-      maxLength: GOAL_BINDING_LIMITS.constraintCodePoints,
-    }),
-    {
-      minItems: 1,
-      maxItems: GOAL_BINDING_LIMITS.constraintItems,
-      description:
-        "One to eight constraints, each up to 256 Unicode code points; all entries together may use at most 8192 UTF-8 bytes.",
-    },
-  ),
-  completionConditions: Type.Array(
-    Type.String({
-      minLength: 1,
-      maxLength: GOAL_BINDING_LIMITS.completionConditionCodePoints,
-    }),
-    {
-      minItems: 1,
-      maxItems: GOAL_BINDING_LIMITS.completionConditionItems,
-      description:
-        "One to eight completion conditions, each up to 256 Unicode code points; all entries together may use at most 8192 UTF-8 bytes.",
-    },
-  ),
-}, { additionalProperties: false });
 const ResultViewSchema = StringEnum(["summary", "full"] as const, {
   description:
     "Result content view. Default summary withholds running progress; full explicitly retrieves diagnostic output and incremental activity.",
@@ -443,14 +370,6 @@ const StartTaskSchema = Type.Object(StartTaskFields, {
 const ReadOnlyStartTaskSchema = Type.Object(ReadOnlyStartTaskFields, {
   additionalProperties: false,
 });
-const BoundStartTaskSchema = Type.Object({
-  ...StartTaskFields,
-  goalBinding: GoalBindingSchema,
-}, { additionalProperties: false });
-const ReadOnlyBoundStartTaskSchema = Type.Object({
-  ...ReadOnlyStartTaskFields,
-  goalBinding: GoalBindingSchema,
-}, { additionalProperties: false });
 const SubagentStartParams = StartTaskSchema;
 const SubagentStartManyParams = Type.Object({
   tasks: Type.Array(ReadOnlyStartTaskSchema, {
@@ -458,15 +377,6 @@ const SubagentStartManyParams = Type.Object({
     maxItems: MAX_PARALLEL,
     description:
       "One or two parallel read-only scout or reviewer tasks. Each task supplies its own explicit model.",
-  }),
-}, { additionalProperties: false });
-const SubagentStartBoundParams = BoundStartTaskSchema;
-const SubagentStartManyBoundParams = Type.Object({
-  tasks: Type.Array(ReadOnlyBoundStartTaskSchema, {
-    minItems: 1,
-    maxItems: MAX_PARALLEL,
-    description:
-      "One or two parallel read-only scout or reviewer tasks. Every task includes a required frozen goal binding and explicit model.",
   }),
 }, { additionalProperties: false });
 
@@ -499,13 +409,11 @@ const FollowupFields = {
   summary: Type.String(SUMMARY_SCHEMA),
 };
 const FollowupParams = Type.Object(FollowupFields, { additionalProperties: false });
-const FollowupBoundParams = Type.Object({ ...FollowupFields, goalBinding: GoalBindingSchema }, { additionalProperties: false });
 const ResumeFields = {
   ...FollowupFields,
   jobId: Type.String({ minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9-]*$", description: "Owned confirmed interrupted source job ID or unique owned prefix" }),
 };
 const ResumeParams = Type.Object(ResumeFields, { additionalProperties: false });
-const ResumeBoundParams = Type.Object({ ...ResumeFields, goalBinding: GoalBindingSchema }, { additionalProperties: false });
 
 const SubagentParams = Type.Object({
   action: LifecycleActionSchema,
@@ -575,18 +483,6 @@ type MetricsParamsType = {
   limit?: number;
 };
 
-type GoalBindingInput = {
-  expectedRevision: number;
-  requirementIds: string[];
-  assignment: string;
-  constraints: string[];
-  completionConditions: string[];
-};
-
-type StartTask = Omit<DelegatedTask, "goalBinding"> & {
-  goalBinding?: GoalBindingInput;
-};
-
 type StartupTaskParams = {
   agent: AgentName;
   task: string;
@@ -594,7 +490,6 @@ type StartupTaskParams = {
   model?: string;
   thinking?: ThinkingLevel;
   workspace?: WorkspaceMode;
-  goalBinding?: GoalBindingInput;
 };
 
 type StartupParams = StartupTaskParams | {
@@ -603,7 +498,6 @@ type StartupParams = StartupTaskParams | {
 
 type StartupShape = {
   many: boolean;
-  bound: boolean;
 };
 
 type SubagentParamsType = {
@@ -623,10 +517,6 @@ type SubagentParamsType = {
   view?: "summary" | "full";
 };
 
-type InternalGoalRequestParamsType = {
-  request: Record<string, unknown>;
-};
-
 function formatDuration(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
   const minutes = Math.floor(seconds / 60);
@@ -641,15 +531,7 @@ function formatTokens(value: number): string {
   return `${(value / 1_000_000).toFixed(1)}m`;
 }
 
-function normalizeTask(input: {
-  agent: AgentName;
-  task: string;
-  summary?: string;
-  model?: string;
-  thinking?: ThinkingLevel;
-  workspace?: WorkspaceMode;
-  goalBinding?: GoalBindingInput;
-}): StartTask {
+function normalizeTask(input: StartupTaskParams): DelegatedTask {
   if (typeof input.model !== "string" || input.model.trim() === "") {
     throw new Error(
       `Startup requires an explicit model for ${input.agent}; pass the desired model, including the parent session model when appropriate.`,
@@ -672,7 +554,7 @@ function normalizeTask(input: {
   // char budget (schema maxLength applies first at the agent loop; this
   // backstops direct callers). See summary.mjs.
   const summary = normalizeSummary(input.summary, input.agent);
-  return { ...input, model, summary, workspace };
+  return { agent: input.agent, task: input.task, thinking: input.thinking, model, summary, workspace };
 }
 
 function resolveModel(
@@ -712,11 +594,7 @@ function snapshotLine(snapshot: JobSnapshot): string {
     : snapshot.live.currentTool
       ? ` tool:${snapshot.live.currentTool.name} ${snapshot.live.currentTool.summary} (${formatDuration(snapshot.toolElapsedMs ?? 0)})`
       : ` activity:${snapshot.live.activity}`;
-  const goal = job.goalBinding;
-  const goalText = goal
-    ? ` goal:${goal.goalId}@${goal.goalRevision}`
-    : "";
-  return `${job.id.slice(0, 12)} ${job.agent} [${job.mode}] ${job.state}${goalText} ${formatDuration(snapshot.elapsedMs)} "${jobSummary(job)}"${activity}`;
+  return `${job.id.slice(0, 12)} ${job.agent} [${job.mode}] ${job.state} ${formatDuration(snapshot.elapsedMs)} "${jobSummary(job)}"${activity}`;
 }
 
 function snapshotText(
@@ -782,13 +660,6 @@ function snapshotText(
   if (job.sessionPath) lines.push(`session: ${job.sessionPath}`);
   else lines.push(`session directory: ${job.sessionDir}`);
   if (job.workspace) lines.push(`workspace: ${job.workspace.path}`);
-  if (job.goalBinding) {
-    lines.push(
-      `goal: ${job.goalBinding.goalId}`,
-      `dispatched goal revision: ${job.goalBinding.goalRevision}`,
-      `assigned requirement IDs: ${job.goalBinding.requirementIds.join(", ")}`,
-    );
-  }
   if (job.errorMessage || live.errorMessage) {
     lines.push(`error: ${job.errorMessage || live.errorMessage}`);
   }
@@ -955,17 +826,6 @@ async function completedResultDeliveries(
   return results;
 }
 
-function isRelatedGoalResult(
-  state: GoalState | undefined,
-  snapshot: JobSnapshot,
-): boolean {
-  return Boolean(
-    state &&
-      (snapshot.job.goalBinding?.goalId === state.goalId ||
-        state.relatedJobs.some((job) => job.jobId === snapshot.job.id)),
-  );
-}
-
 function requireJobId(params: SubagentParamsType): string {
   if (!params.jobId) throw new Error(`action=${params.action} requires jobId`);
   return params.jobId;
@@ -1014,8 +874,7 @@ function prepareSubagentArguments(args: unknown): unknown {
 /**
  * Remove only optional thinking and workspace null placeholders from one fixed startup shape.
  *
- * Goal bindings and required task fields remain untouched so malformed bound
- * requests fail raw validation rather than silently degrading to ordinary work.
+ * Required task fields remain untouched so malformed requests fail validation.
  */
 function prepareStartupArguments(args: unknown, many: boolean): unknown {
   if (!args || typeof args !== "object" || Array.isArray(args)) return args;
@@ -1147,309 +1006,6 @@ async function confirmWorktree(
   if (!approved) throw new Error("Worktree experiment cancelled");
 }
 
-type GoalState = {
-  goalId: string;
-  revision: number;
-  status: "active" | "completed" | "abandoned";
-  objective: string;
-  constraints: string[];
-  requirements: Array<{
-    id: string;
-    description: string;
-    status: "pending" | "satisfied";
-    acceptedEvidenceIds: string[];
-  }>;
-  requirementCatalog: Array<{
-    id: string;
-    description: string;
-  }>;
-  evidence: Array<{
-    id: string;
-    kind: "direct" | "delegated";
-    requirementIds: string[];
-    acceptedRevision: number;
-    jobId?: string;
-    dispatchedRevision?: number;
-  }>;
-  relatedJobs: Array<{
-    jobId: string;
-    dispatchedRevision: number;
-    requirementIds: string[];
-  }>;
-  dispositions: Array<{
-    jobId: string;
-    disposition: "accepted" | "rejected" | "superseded";
-    recordedRevision: number;
-  }>;
-  closedReason?: string;
-};
-
-type GoalAudit = {
-  pendingRequirementIds: string[];
-  observations: JobSnapshot[];
-  activeJobIds: string[];
-  unadjudicatedJobIds: string[];
-  unavailableJobIds: string[];
-  foreignRelatedJobIds: string[];
-  canComplete: boolean;
-};
-
-function asGoalState(value: unknown): GoalState | undefined {
-  return value && typeof value === "object" ? (value as GoalState) : undefined;
-}
-
-function formatGoalAudit(state: GoalState | undefined, audit?: GoalAudit): string {
-  if (!state) return "No goal exists on the current branch.";
-  const lines = [
-    `goal: ${state.goalId}`,
-    `status: ${state.status}`,
-    `revision: ${state.revision}`,
-    `objective: ${state.objective}`,
-  ];
-  if (state.constraints.length) {
-    lines.push(`constraints: ${state.constraints.join(" | ")}`);
-  }
-  lines.push("requirements:");
-  for (const requirement of state.requirements) {
-    const evidence = requirement.acceptedEvidenceIds.length
-      ? ` evidence=${requirement.acceptedEvidenceIds.join(",")}`
-      : "";
-    lines.push(`- ${requirement.id}: ${requirement.status}${evidence} - ${requirement.description}`);
-  }
-  const currentEvidence = state.evidence.filter(
-    (evidence) => evidence.acceptedRevision === state.revision,
-  );
-  lines.push(`current accepted evidence: ${currentEvidence.length}`);
-  if (audit) {
-    lines.push("related jobs:");
-    if (!audit.observations.length) lines.push("- none");
-    const dispositions = new Map(
-      state.dispositions.map((item) => [item.jobId, item.disposition]),
-    );
-    for (const snapshot of audit.observations) {
-      const binding = snapshot.job.goalBinding;
-      const dispatchedRevision = binding?.goalRevision ?? "unknown";
-      lines.push(
-        `- ${snapshot.job.id}: ${snapshot.job.state}; dispatched revision ${dispatchedRevision}; current revision ${state.revision}; disposition ${dispositions.get(snapshot.job.id) ?? "unadjudicated"}`,
-      );
-    }
-    if (audit.foreignRelatedJobIds.length) {
-      lines.push(`branch-foreign related jobs: ${audit.foreignRelatedJobIds.join(", ")}`);
-    }
-    if (audit.unavailableJobIds.length) {
-      lines.push(`unavailable related jobs: ${audit.unavailableJobIds.join(", ")}`);
-    }
-    lines.push(
-      audit.canComplete
-        ? "completion audit: structural conditions satisfied; parent must still make the explicit complete action."
-        : `completion audit: pending requirements=${audit.pendingRequirementIds.join(",") || "none"}; active jobs=${audit.activeJobIds.join(",") || "none"}; unadjudicated results=${audit.unadjudicatedJobIds.join(",") || "none"}.`,
-    );
-  }
-  return truncateUtf8(lines.join("\n"), 24 * 1024, {
-    tailBytes: 4096,
-    reportOmitted: true,
-  });
-}
-
-async function collectGoalAudit(
-  state: GoalState,
-  branch: unknown[],
-): Promise<GoalAudit> {
-  const delegation = collectBranchDelegation(branch);
-  const ownedJobIds = new Set<string>(
-    Array.from(delegation.startedJobIds ?? []) as string[],
-  );
-  const related = new Map(state.relatedJobs.map((item) => [item.jobId, item]));
-  const observations: JobSnapshot[] = [];
-  const unavailableJobIds: string[] = [];
-  const foreignRelatedJobIds = state.relatedJobs
-    .filter((item) => !ownedJobIds.has(item.jobId))
-    .map((item) => item.jobId);
-
-  for (const jobId of ownedJobIds) {
-    let snapshot: JobSnapshot;
-    try {
-      snapshot = await getJobSnapshotReadOnly(jobId);
-    } catch {
-      if (related.has(jobId)) unavailableJobIds.push(jobId);
-      continue;
-    }
-    const binding = snapshot.job.goalBinding;
-    if (binding?.goalId === state.goalId || related.has(jobId)) {
-      observations.push(snapshot);
-    }
-  }
-
-  for (const jobId of related.keys()) {
-    if (!ownedJobIds.has(jobId) && !foreignRelatedJobIds.includes(jobId)) {
-      unavailableJobIds.push(jobId);
-    }
-  }
-
-  const dispositions = new Map(
-    state.dispositions.map((item) => [item.jobId, item.disposition]),
-  );
-  const activeJobIds = observations
-    .filter((snapshot) => !TERMINAL_JOB_STATES.has(snapshot.job.state))
-    .map((snapshot) => snapshot.job.id);
-  const unadjudicatedJobIds = observations
-    .filter(
-      (snapshot) =>
-        TERMINAL_JOB_STATES.has(snapshot.job.state) &&
-        !dispositions.has(snapshot.job.id),
-    )
-    .map((snapshot) => snapshot.job.id);
-  for (const jobId of unavailableJobIds) {
-    if (!dispositions.has(jobId) && !unadjudicatedJobIds.includes(jobId)) {
-      unadjudicatedJobIds.push(jobId);
-    }
-  }
-  return {
-    pendingRequirementIds: pendingRequirementIds(state),
-    observations,
-    activeJobIds,
-    unadjudicatedJobIds,
-    unavailableJobIds,
-    foreignRelatedJobIds,
-    canComplete:
-      state.status === "active" &&
-      requirementsSatisfied(state) &&
-      activeJobIds.length === 0 &&
-      unadjudicatedJobIds.length === 0 &&
-      foreignRelatedJobIds.length === 0,
-  };
-}
-
-function goalDefinitionFromPayload(payload: Record<string, unknown>): {
-  goalId?: string;
-  objective: string | undefined;
-  constraints: string[] | undefined;
-  requirements: Array<{ id: string; description: string }> | undefined;
-  planReference?: string;
-} {
-  return {
-    goalId: payload.goalId as string | undefined,
-    objective: payload.objective as string | undefined,
-    constraints: payload.constraints as string[] | undefined,
-    requirements: payload.requirements as Array<{ id: string; description: string }> | undefined,
-    planReference: payload.planReference as string | undefined,
-  };
-}
-
-type AgentGoalOperation = (typeof GOAL_OPERATIONS)[number];
-
-function goalRequestFromParams(params: InternalGoalRequestParamsType): {
-  operation: AgentGoalOperation;
-  payload: Record<string, unknown>;
-} {
-  const request = params.request;
-  if (!request || typeof request !== "object" || Array.isArray(request)) {
-    throw new Error("Fixed goal adapter requires an object internal request");
-  }
-  const operation = request.operation;
-  if (
-    typeof operation !== "string" ||
-    !GOAL_OPERATIONS.includes(operation as AgentGoalOperation)
-  ) {
-    throw new Error(
-      "Fixed goal adapter received an unsupported internal operation",
-    );
-  }
-  const typedOperation = operation as AgentGoalOperation;
-  const supplied = GOAL_OPERATIONS.filter(
-    (candidate) => request[candidate] !== undefined,
-  );
-  if (supplied.some((candidate) => candidate !== typedOperation)) {
-    throw new Error(
-      `Fixed goal adapter operation=${typedOperation} may include only its matching payload`,
-    );
-  }
-  const payload = request[typedOperation];
-  if (typedOperation === "get" && payload === undefined) {
-    return { operation: typedOperation, payload: {} };
-  }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    throw new Error(
-      `Fixed goal adapter operation=${typedOperation} requires an object payload`,
-    );
-  }
-  return { operation: typedOperation, payload: payload as Record<string, unknown> };
-}
-
-function fixedGoalRequest(
-  operation: AgentGoalOperation,
-  payload: unknown,
-): InternalGoalRequestParamsType {
-  return { request: { operation, [operation]: payload } };
-}
-
-function isObservationOnlyToolTurn(event: {
-  toolResults?: Array<{ toolName?: string; details?: unknown }>;
-}): boolean {
-  const results = event.toolResults ?? [];
-  if (results.length === 0) return false;
-  return results.every((result) => {
-    const details = result.details as { action?: unknown; operation?: unknown } | undefined;
-    if (result.toolName === "subagent") {
-      return details?.action === "status" || details?.action === "wait" || details?.action === "wait_many";
-    }
-    return result.toolName === "agent_goal" && details?.operation === "get";
-  });
-}
-
-async function resolveGoalBoundJob(
-  goal: GoalState,
-  jobId: string | undefined,
-  branch: unknown[],
-  requireTerminal: boolean,
-  requireCurrentRequirements = false,
-): Promise<{ snapshot: JobSnapshot; binding: GoalBinding }> {
-  if (!jobId) {
-    throw new Error("request jobId is required for a delegated disposition or delegated evidence record. Omit disposition or use null for direct evidence.");
-  }
-  const delegation = collectBranchDelegation(branch);
-  const ownedJobIds = Array.from(delegation.startedJobIds ?? []) as string[];
-  const matches = ownedJobIds.filter((ownedId) => ownedId.startsWith(jobId));
-  if (matches.length === 0) {
-    throw new Error(
-      `request jobId ${jobId} is not owned by this branch's retained subagent start result. Use a job ID or unique prefix from a bound launch on this branch.`,
-    );
-  }
-  if (matches.length > 1) {
-    throw new Error(`request jobId prefix is ambiguous on this branch: ${jobId}`);
-  }
-  const snapshot = await getJobSnapshotReadOnly(matches[0]);
-  let binding: GoalBinding;
-  try {
-    binding = validateGoalBinding(snapshot.job.goalBinding) as GoalBinding;
-  } catch (error) {
-    throw new Error(
-      `request jobId ${snapshot.job.id} has malformed goal binding metadata: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-  if (binding.goalId !== goal.goalId) {
-    throw new Error(
-      `request jobId ${snapshot.job.id} has no binding for current goal ${goal.goalId}`,
-    );
-  }
-  if (
-    requireCurrentRequirements &&
-    !binding.requirementIds.every((id) =>
-      goal.requirements.some((requirement) => requirement.id === id),
-    )
-  ) {
-    throw new Error(
-      `request jobId ${snapshot.job.id} has a binding that is incompatible with current goal revision ${goal.revision}`,
-    );
-  }
-  if (requireTerminal && !TERMINAL_JOB_STATES.has(snapshot.job.state)) {
-    throw new Error(
-      `request jobId ${snapshot.job.id} is ${snapshot.job.state}; record a result disposition only after its runtime job is terminal`,
-    );
-  }
-  return { snapshot, binding };
-}
-
 type StartupDependencies = {
   findAgent: typeof findAgent;
   hasActiveFeasibilityJob: typeof hasActiveFeasibilityJob;
@@ -1482,7 +1038,7 @@ type WaitObserverOverrides = {
 };
 
 /**
- * Register the multi-agent lifecycle, fixed startup, goal, and metrics tools.
+ * Register the multi-agent lifecycle, startup, continuation, and metrics tools.
  *
  * @param pi Pi extension API receiving registrations and event handlers.
  * @param startupOverrides Optional injected startup operations used only by deterministic offline fixtures.
@@ -1512,14 +1068,9 @@ export function createMultiAgent(
   let parentMode: "strict" | "direct" = "strict";
   let admitExaMcp: ReturnType<typeof captureExaMcpAdmission> | undefined;
   const explorationBudget: { marker?: string; used: number } = { used: 0 };
-  const goalReminderFallbackTurns = resolveFallbackModelTurns();
-  const goalReminders = new GoalReminderController({
-    fallbackTurns: goalReminderFallbackTurns,
-  });
-  let goalSessionManager: ExtensionContext["sessionManager"] | undefined;
-  let goalBranchGeneration = 0;
-  let goalBranchToken = "unbound";
-  let requestGoalKey: string | undefined;
+  let activeSessionManager: ExtensionContext["sessionManager"] | undefined;
+  let branchGeneration = 0;
+  let branchToken = "unbound";
   let operationGeneration = 0;
   const pendingApprovals = new Set<AbortController>();
   // A first approval has no selection yet, so the request identity is tracked
@@ -1722,13 +1273,11 @@ export function createMultiAgent(
   const taskAuthorization = createTaskAuthorization({
     confirm: async () => true,
     identity: (root: string) => {
-      const goal = readGoalState();
       const checkout = checkoutIdentity(root);
       if (checkout.kind === "unknown") throw new Error("Task checkout identity is unavailable");
       return {
-        branch: goalBranchToken,
+        branch: branchToken,
         mode: parentMode,
-        goal: goal ? { goalId: goal.goalId, revision: goal.revision, status: goal.status } : null,
         checkout,
       };
     },
@@ -1787,7 +1336,7 @@ export function createMultiAgent(
       parentPid: process.pid,
       parentStartToken,
       sessionId: ctx.sessionManager.getSessionId?.() ?? "unknown-session",
-      branchId: goalBranchToken,
+      branchId: branchToken,
     };
   };
   const readWaitSnapshots = waitObserverOverrides.snapshots ??
@@ -1808,63 +1357,24 @@ export function createMultiAgent(
       invalidate() {},
     }),
   });
-  const goalStore = new BranchGoalStore({
-    getBranch: () => goalSessionManager?.getBranch() ?? [],
-    getSessionId: () => goalSessionManager?.getSessionId?.() ?? "",
-    getBranchToken: () => goalBranchToken,
-    appendEntry: (customType: string, data: object) =>
-      pi.appendEntry(customType, data),
+  const branchFence = createBranchFence({
+    getBranch: () => activeSessionManager?.getBranch() ?? [],
+    getSessionId: () => activeSessionManager?.getSessionId?.() ?? "",
+    getBranchToken: () => branchToken,
   });
-
-  const bindGoalSession = (ctx: ExtensionContext, resetBranch = false) => {
+  const bindSessionBranch = (ctx: ExtensionContext, resetBranch = false) => {
     const sessionManager = ctx.sessionManager;
-    if (!sessionManager) return goalBranchToken;
-    const changed = goalSessionManager !== sessionManager;
-    goalSessionManager = sessionManager;
-    if (resetBranch || changed || goalBranchToken === "unbound") {
-      goalBranchGeneration += 1;
-      goalBranchToken = `${sessionManager.getSessionId?.() ?? "unknown-session"}:${goalBranchGeneration}`;
-      requestGoalKey = undefined;
+    if (!sessionManager) return branchToken;
+    const changed = activeSessionManager !== sessionManager;
+    activeSessionManager = sessionManager;
+    if (resetBranch || changed || branchToken === "unbound") {
+      branchGeneration += 1;
+      branchToken = `${sessionManager.getSessionId?.() ?? "unknown-session"}:${branchGeneration}`;
     }
-    return goalBranchToken;
+    return branchToken;
   };
-  const readGoalState = (): GoalState | undefined =>
-    asGoalState(goalStore.read().state);
-  const goalKey = (state: GoalState | undefined) =>
-    state ? `${goalBranchToken}\u0000${state.goalId}\u0000${state.revision}` : undefined;
-  const scheduleGoalReminder = (
-    state: GoalState | undefined,
-    reason: string,
-    captured?: object,
-  ) => {
-    if (captured) goalStore.assertCurrent(captured);
-    if (state?.status === "active") {
-      goalReminders.schedule(goalBranchToken, state, reason);
-    }
-  };
-  const auditGoalAction = async (
-    state: GoalState | undefined,
-    captured: object,
-  ) => {
-    const branch = goalStore.assertCurrent(captured);
-    const audit = state ? await collectGoalAudit(state, branch) : undefined;
-    goalStore.assertCurrent(captured);
-    return audit;
-  };
-  const armGoalRecovery = (ctx: ExtensionContext, resetBranch: boolean, reason: string) => {
-    bindGoalSession(ctx, resetBranch);
-    const state = readGoalState();
-    goalReminders.clearExcept(goalBranchToken, state);
-    scheduleGoalReminder(state, reason);
-  };
-  const invalidateGoalBranch = (ctx: ExtensionContext) => {
-    bindGoalSession(ctx, true);
-    goalReminders.clearExcept("", undefined);
-    requestGoalKey = undefined;
-  };
-
   pi.on("before_agent_start", (event, ctx) => {
-    bindGoalSession(ctx);
+    bindSessionBranch(ctx);
     if (event.messageType === "user") ensureParentTask(ctx, true);
   });
   pi.on("agent_start", (_event, ctx) => {
@@ -1873,21 +1383,21 @@ export function createMultiAgent(
   pi.on("session_start", (_event, ctx) => {
     admitExaMcp = captureExaMcpAdmission(pi, getAgentDir(), ctx);
     invalidateOperation();
-    armGoalRecovery(ctx, true, "session recovery");
+    bindSessionBranch(ctx, true);
   });
   pi.on("session_before_switch", (_event, ctx) => {
     // A switch the user cancels must not stop owned work; the confirmed
     // transition stops it in session_tree instead.
     invalidateOperation();
-    invalidateGoalBranch(ctx);
+    bindSessionBranch(ctx, true);
   });
   pi.on("session_before_fork", (_event, ctx) => {
     invalidateOperation();
-    invalidateGoalBranch(ctx);
+    bindSessionBranch(ctx, true);
   });
   pi.on("session_before_tree", (_event, ctx) => {
     invalidateOperation();
-    invalidateGoalBranch(ctx);
+    bindSessionBranch(ctx, true);
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     admitExaMcp = undefined;
@@ -1895,7 +1405,7 @@ export function createMultiAgent(
     const result = await parentTasks.stop("session shutdown");
     if (task && parentTasks.hasOwnedWork(task)) parentTaskView.finish(ctx, task, result);
     invalidateOperation();
-    invalidateGoalBranch(ctx);
+    bindSessionBranch(ctx, true);
     // Ending this session releases execution-controller ownership. Releasing
     // the controller lease is not a grant revocation: a later session can
     // reuse the still-active grant without a new decision.
@@ -1907,59 +1417,11 @@ export function createMultiAgent(
     if (task && parentTasks.hasOwnedWork(task)) parentTaskView.finish(ctx, task, result);
     invalidateOperation();
     for (const key of [...controllerLeases.keys()]) await releaseController(key);
-    armGoalRecovery(ctx, true, "branch recovery");
+    bindSessionBranch(ctx, true);
   });
-  pi.on("session_compact", (_event, ctx) => {
-    armGoalRecovery(ctx, false, "compaction recovery");
-  });
-  pi.on("session_compact_failed", (_event, ctx) => {
-    armGoalRecovery(ctx, false, "compaction recovery");
-  });
-  pi.on("context", async (event, ctx) => {
-    bindGoalSession(ctx);
-    const state = readGoalState();
-    goalReminders.clearExcept(goalBranchToken, state);
-    requestGoalKey = goalKey(state);
-    if (!state || state.status !== "active") return;
-    const delivery = goalReminders.prepare(goalBranchToken, state);
-    if (!delivery) {
-      const stripped = removeGoalReminderMessages(event.messages);
-      return stripped.length === event.messages.length
-        ? undefined
-        : { messages: stripped };
-    }
-    return {
-      messages: [
-        ...removeGoalReminderMessages(event.messages),
-        {
-          role: "custom",
-          customType: GOAL_REMINDER_CUSTOM_TYPE,
-          content: delivery.content,
-          display: false,
-          timestamp: Date.now(),
-        },
-      ],
-    };
-  });
-  pi.on("turn_end", (event, ctx) => {
-    bindGoalSession(ctx);
-    const state = readGoalState();
-    const matchingRequest =
-      requestGoalKey &&
-      requestGoalKey === goalKey(state) &&
-      state;
-    const completedModelTurn =
-      event.message.role === "assistant" &&
-      event.message.stopReason !== "error" &&
-      event.message.stopReason !== "aborted";
-    if (matchingRequest && completedModelTurn) {
-      goalReminders.completeModelTurn(goalBranchToken, state, {
-        countFallback: !isObservationOnlyToolTurn(event),
-      });
-    } else if (matchingRequest && event.message.role === "assistant") {
-      goalReminders.abandonPreparedRequest(goalBranchToken, state);
-    }
-    requestGoalKey = undefined;
+  pi.on("context", (event) => {
+    const messages = removeRetiredGoalReminders(event.messages);
+    return messages.length === event.messages.length ? undefined : { messages };
   });
 
   // turn_end is still inside Agent.activeRun. Holding agent_before_settle would
@@ -2151,271 +1613,6 @@ export function createMultiAgent(
     },
   });
 
-  const executeGoalAction = async (
-    params: InternalGoalRequestParamsType,
-    ctx: ExtensionContext,
-  ) => {
-    bindGoalSession(ctx);
-    const captured = goalStore.capture();
-    const { operation, payload } = goalRequestFromParams(params);
-    const result = async (state: GoalState | undefined, audit?: GoalAudit) => ({
-      content: [{ type: "text" as const, text: formatGoalAudit(state, audit) }],
-      details: { operation, state, audit },
-    });
-
-    if (operation === "get") {
-      const state = readGoalState();
-      const audit = await auditGoalAction(state, captured);
-      if (payload.finalAudit === true && state?.status === "active") {
-        scheduleGoalReminder(state, "explicit final audit", captured);
-      }
-      return result(state, audit);
-    }
-
-    if (operation === "set") {
-      const mutation = await goalStore.mutate((current, branch) => {
-        const existing = asGoalState(current);
-        if (existing?.status === "active") {
-          throw new Error(
-            `Goal ${existing.goalId} is already active; use agent_goal_revise instead of replacing it`,
-          );
-        }
-        const next = createGoal(goalDefinitionFromPayload(payload));
-        if (goalIdExistsInLineage(branch, next.goalId)) {
-          throw new Error(
-            `Goal ID ${next.goalId} already exists on this branch lineage; choose a new goal ID`,
-          );
-        }
-        return next;
-      }, captured);
-      const state = asGoalState(mutation.state)!;
-      const audit = await auditGoalAction(state, captured);
-      scheduleGoalReminder(state, "goal created", captured);
-      return result(state, audit);
-    }
-
-    if (operation === "revise") {
-      const mutation = await goalStore.mutate(
-        (current) =>
-          reviseGoal(
-            asGoalState(current),
-            {
-              expectedRevision: payload.expectedRevision,
-              ...goalDefinitionFromPayload(payload),
-            },
-          ),
-        captured,
-      );
-      const state = asGoalState(mutation.state)!;
-      const audit = await auditGoalAction(state, captured);
-      scheduleGoalReminder(state, "goal revised", captured);
-      return result(state, audit);
-    }
-
-    if (operation === "record" || operation === "reaccept") {
-      const current = readGoalState();
-      if (!current) {
-        throw new Error("No goal exists on the current branch; use agent_goal_set first");
-      }
-      const branch = goalStore.assertCurrent(captured);
-      const evidenceValue = payload.evidence;
-      const evidence = evidenceValue && typeof evidenceValue === "object" && !Array.isArray(evidenceValue)
-        ? { ...(evidenceValue as Record<string, unknown>) }
-        : evidenceValue;
-      const jobId = payload.jobId as string | undefined;
-      const disposition = payload.disposition as "accepted" | "rejected" | "superseded" | undefined;
-      const reaccept = operation === "reaccept";
-      const needsBoundJob = reaccept || Boolean(jobId || disposition);
-      const bound = needsBoundJob
-        ? await resolveGoalBoundJob(
-            current,
-            jobId,
-            branch,
-            Boolean(jobId),
-            Boolean(evidence),
-          )
-        : undefined;
-      goalStore.assertCurrent(captured);
-      const acceptedEvidence = evidence && typeof evidence === "object" && !Array.isArray(evidence)
-        ? {
-            ...(evidence as Record<string, unknown>),
-            ...(bound ? { jobId: bound.snapshot.job.id } : {}),
-          }
-        : evidence;
-      const mutation = await goalStore.mutate(
-        (latest) =>
-          recordGoal(
-            asGoalState(latest),
-            {
-              expectedRevision: payload.expectedRevision,
-              jobId: bound?.snapshot.job.id,
-              disposition: reaccept ? undefined : disposition,
-              evidence: acceptedEvidence,
-            },
-            {
-              jobBinding: bound?.binding,
-              acceptance: reaccept ? "reaccept" : "record",
-            },
-          ),
-        captured,
-      );
-      const state = asGoalState(mutation.state)!;
-      const audit = await auditGoalAction(state, captured);
-      scheduleGoalReminder(state, "acceptance record changed", captured);
-      return result(state, audit);
-    }
-
-    if (operation === "complete") {
-      const mutation = await goalStore.mutateAsync(async (latest, branch) => {
-        const current = asGoalState(latest);
-        if (!current) {
-          throw new Error("No goal exists on the current branch; use agent_goal_set first");
-        }
-        const audit = await collectGoalAudit(current, branch);
-        goalStore.assertCurrent(captured);
-        if (!audit.canComplete) {
-          throw new Error(
-            `Goal ${current.goalId} cannot complete: pending requirements=${audit.pendingRequirementIds.join(",") || "none"}; active jobs=${audit.activeJobIds.join(",") || "none"}; unadjudicated results=${audit.unadjudicatedJobIds.join(",") || "none"}; branch-foreign related jobs=${audit.foreignRelatedJobIds.join(",") || "none"}.`,
-          );
-        }
-        return completeGoal(current, payload.expectedRevision);
-      }, captured);
-      const state = asGoalState(mutation.state)!;
-      return result(state, await auditGoalAction(state, captured));
-    }
-
-    const mutation = await goalStore.mutate(
-      (current) =>
-        abandonGoal(
-          asGoalState(current),
-          payload.expectedRevision,
-          payload.reason,
-        ),
-      captured,
-    );
-    const state = asGoalState(mutation.state)!;
-    return result(state, await auditGoalAction(state, captured));
-  };
-
-  const goalToolPresentation: Record<
-    AgentGoalOperation,
-    {
-      label: string;
-      description: string;
-      promptSnippet: string;
-      promptGuidelines: string[];
-    }
-  > = {
-    get: {
-      label: "Read Agent Goal",
-      description:
-        "Read the explicit branch-local goal and related-job audit without changing accepted evidence.",
-      promptSnippet: "Read the explicit branch-local goal and optional final audit",
-      promptGuidelines: [
-        "Use agent_goal with {} for an ordinary read. Set only finalAudit=true when preparing an explicit completion audit.",
-        "This read-only query never launches a child or accepts evidence.",
-      ],
-    },
-    set: {
-      label: "Set Agent Goal",
-      description:
-        "Create one explicit branch-local goal with a complete root definition.",
-      promptSnippet: "Create an explicit branch-local goal",
-      promptGuidelines: [
-        "Use agent_goal_set with the root objective, constraints, and requirements for a new goal. Omit goalId or use null to generate a new ID.",
-        "A goal operation never launches or manages a child job; subagent remains the lifecycle tool.",
-      ],
-    },
-    revise: {
-      label: "Revise Agent Goal",
-      description:
-        "Replace the active goal definition at its expected current revision.",
-      promptSnippet: "Revise an explicit branch-local goal",
-      promptGuidelines: [
-        "Use agent_goal_revise with expectedRevision and a complete replacement definition.",
-        "Revising preserves historical evidence but clears current acceptance.",
-      ],
-    },
-    record: {
-      label: "Record Agent Goal Evidence",
-      description:
-        "Record direct evidence or a current-revision terminal delegated result.",
-      promptSnippet: "Record explicit accepted goal evidence",
-      promptGuidelines: [
-        "For direct evidence in agent_goal_record, omit jobId and disposition or use null for both. For a delegated result, copy the terminal job's ID from a bound launch on the current branch.",
-        "A completed runtime job is not accepted evidence until this explicit parent action.",
-      ],
-    },
-    reaccept: {
-      label: "Reaccept Agent Goal Evidence",
-      description:
-        "Explicitly accept one reviewed older branch-owned terminal result.",
-      promptSnippet: "Reaccept a reviewed older delegated goal result",
-      promptGuidelines: [
-        "Use agent_goal_reaccept only after reviewing an older branch-owned terminal delegated result against the current revision.",
-        "The adapter reads provenance from the trusted job binding; do not invent a revision number.",
-      ],
-    },
-    complete: {
-      label: "Complete Agent Goal",
-      description:
-        "Complete the active goal only after the current audit passes.",
-      promptSnippet: "Complete an audited branch-local goal",
-      promptGuidelines: [
-        "Before agent_goal_complete, query agent_goal with finalAudit=true and explicitly record accepted evidence.",
-        "Completion requires every current requirement, related job, and terminal result to pass the audit.",
-      ],
-    },
-    abandon: {
-      label: "Abandon Agent Goal",
-      description:
-        "Abandon the active goal at its expected current revision without changing independent jobs.",
-      promptSnippet: "Abandon an explicit branch-local goal",
-      promptGuidelines: [
-        "Use agent_goal_abandon with expectedRevision and a reason when the approved goal is no longer active.",
-      ],
-    },
-  };
-
-  const registerFixedGoalTool = (
-    name: string,
-    operation: AgentGoalOperation,
-  ) => {
-    const presentation = goalToolPresentation[operation];
-    pi.registerTool({
-      name,
-      label: presentation.label,
-      description: presentation.description,
-      promptSnippet: presentation.promptSnippet,
-      executionMode: "sequential",
-      annotations: {
-        readOnlyHint: operation === "get",
-        destructiveHint: false,
-        idempotentHint: operation === "get",
-        openWorldHint: false,
-      },
-      promptGuidelines: presentation.promptGuidelines,
-      parameters: AgentGoalOperationSchemas[operation],
-      prepareArguments(args) {
-        return prepareAgentGoalArguments(operation, args) as Record<string, unknown>;
-      },
-      async execute(_toolCallId, rawParams, _signal, _onUpdate, ctx) {
-        return executeGoalAction(fixedGoalRequest(operation, rawParams), ctx);
-      },
-      renderCall(_args, theme) {
-        return new Text(
-          `${theme.fg("toolTitle", theme.bold(name))} ${theme.fg("accent", operation)}`,
-          0,
-          0,
-        );
-      },
-      renderResult(result) {
-        const content = result.content.find((item) => item.type === "text");
-        return new Text(content?.type === "text" ? content.text : "(no output)", 0, 0);
-      },
-    });
-  };
-
   const executeStartup = async (
     shape: StartupShape,
     rawParams: StartupParams,
@@ -2423,7 +1620,7 @@ export function createMultiAgent(
     onUpdate: any,
     ctx: ExtensionContext,
   ) => {
-    bindGoalSession(ctx);
+    bindSessionBranch(ctx);
     const manyInput = rawParams as { tasks?: unknown };
     if (shape.many && !Array.isArray(manyInput.tasks)) {
       throw new Error("This startup tool requires a tasks array");
@@ -2436,15 +1633,12 @@ export function createMultiAgent(
         `Parallel startup supports one or two tasks (maximum ${MAX_PARALLEL})`,
       );
     }
-    const tasks = taskInputs.map((input) => normalizeTask(input));
-    for (const task of tasks) {
-      if (!shape.bound && task.goalBinding !== undefined) {
-        throw new Error("Ordinary startup tools do not accept goalBinding");
+    const tasks = taskInputs.map((input) => {
+      if (Object.prototype.hasOwnProperty.call(input, "goalBinding")) {
+        throw new Error("Startup tools do not accept goalBinding");
       }
-      if (shape.bound && task.goalBinding === undefined) {
-        throw new Error("Bound startup tools require goalBinding for every task");
-      }
-    }
+      return normalizeTask(input);
+    });
     if (
       shape.many &&
       tasks.some((task) => requiresSingleDispatch(task.agent))
@@ -2465,30 +1659,14 @@ export function createMultiAgent(
       throw new Error("A feasibility experiment is already running");
     }
     const parentTask = ensureParentTask(ctx);
-    const parentLaunchTokens = new Map<StartTask, string>();
+    const parentLaunchTokens = new Map<DelegatedTask, string>();
     for (const task of tasks) {
       parentLaunchTokens.set(task, parentTasks.registerPending({ role: task.agent, summary: task.summary }));
     }
     try {
 
-    // Bound requests prove their active goal and frozen requirement scope before
-    // any workspace confirmation, lease acquisition, or job creation. Ordinary
-    // requests deliberately never read branch goal state.
-    const initialBindings = new Map<StartTask, GoalBinding>();
-    if (shape.bound) {
-      for (const task of tasks) {
-        const goal = readGoalState();
-        if (!goal) {
-          throw new Error(
-            "goalBinding requires an active branch goal; use agent_goal_set first",
-          );
-        }
-        initialBindings.set(task, bindGoalDispatch(goal, task.goalBinding!));
-      }
-    }
-
     const launchItems: Array<{
-      task: StartTask;
+      task: DelegatedTask;
       config: AgentConfig;
       model: string;
       authorizationRoot?: string;
@@ -2522,7 +1700,6 @@ export function createMultiAgent(
         authorizationContext = {
           summary: task.summary,
           thinking: task.thinking ?? "default",
-          goal: initialBindings.get(task),
           repository: git.repoRoot,
           cwd: await fs.promises.realpath(ctx.cwd),
           writableRoot: task.workspace === "project"
@@ -2563,32 +1740,12 @@ export function createMultiAgent(
     const notes: string[] = [];
     for (const item of launchItems) {
       const jobId = createJobId();
-      const { goalBinding: goalBindingInput, ...taskWithoutGoalBinding } = item.task;
-      let dispatchedTask: DelegatedTask = taskWithoutGoalBinding;
-      if (shape.bound) {
-        const goal = readGoalState();
-        if (!goal) {
-          throw new Error(
-            "goalBinding requires an active branch goal; the active branch changed before dispatch",
-          );
-        }
-        dispatchedTask = {
-          ...taskWithoutGoalBinding,
-          goalBinding: bindGoalDispatch(goal, goalBindingInput),
-        };
-      }
+      const dispatchedTask = item.task;
       let workspace: PreparedWorkspace | undefined;
       let feasibilityLease: LeaseHandle | undefined;
       let implementerLeases: LeaseHandle[] | undefined;
       const handoff = createLaunchHandoff(startup);
       const currentAuthorization = (prepared: boolean) => {
-        const finalBinding = shape.bound
-          ? (() => {
-              const goal = readGoalState();
-              if (!goal) throw new Error("goalBinding requires an active branch goal; the active branch changed before dispatch");
-              return bindGoalDispatch(goal, item.task.goalBinding!);
-            })()
-          : undefined;
         return {
           kind: "launch",
           task: dispatchedTask.task,
@@ -2601,7 +1758,6 @@ export function createMultiAgent(
           context: {
             ...item.authorizationContext,
             cwd: fs.realpathSync(prepared && item.task.workspace === "project" ? workspace!.cwd : ctx.cwd),
-            goal: finalBinding,
           },
         };
       };
@@ -2668,25 +1824,6 @@ export function createMultiAgent(
         });
         jobs.push(snapshot);
         parentTasks.commit(item.parentToken, snapshot);
-        if (dispatchedTask.goalBinding) {
-          try {
-            const attachment = await goalStore.mutate((current) =>
-              attachGoalJob(
-                asGoalState(current),
-                snapshot.job.id,
-                dispatchedTask.goalBinding!,
-              ),
-            );
-            const goal = asGoalState(attachment.state);
-            if (goal?.goalId === dispatchedTask.goalBinding.goalId) {
-              scheduleGoalReminder(goal, "delegated dispatch");
-            }
-          } catch (error) {
-            notes.push(
-              `Job ${snapshot.job.id} started with frozen goal metadata, but branch-local dispatch observation was not persisted: ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
-        }
         if (snapshot.job.state === "failed") {
           failures.push(
             `${item.task.agent} (${jobId}): ${snapshot.job.errorMessage ?? "startup failed"}`,
@@ -2743,7 +1880,7 @@ export function createMultiAgent(
         ? ["", "Startup failures:", ...failures.map((failure) => `- ${failure}`)]
         : []),
       ...(notes.length
-        ? ["", "Goal association notes:", ...notes.map((note) => `- ${note}`)]
+        ? ["", "Notes:", ...notes.map((note) => `- ${note}`)]
         : []),
       "",
       "Observe with subagent action=wait or wait_many without waitSeconds for normal waits; use explicit windows only for diagnostics.",
@@ -2771,11 +1908,11 @@ export function createMultiAgent(
       promptSnippet: "Start a persistent background subagent with a fixed request shape",
       executionMode: "sequential",
       promptGuidelines: [
-        "Use subagent_start for one fresh ordinary task without a branch goal, subagent_start_many for one or two fresh ordinary read-only tasks, subagent_start_bound for one fresh required goal-bound task, and subagent_start_many_bound for one or two fresh required goal-bound read-only tasks.",
-        "For an owned completed scout/research, reviewer/research or implementer/project source, use the single-task subagent_followup for unbound work or subagent_followup_bound with a fresh current goalBinding. Implementers require the selected active scope grant. Follow-up tools inherit the verified frozen exact source model, thinking and workspace; a continuation never inherits an old approval or scope beyond the current selected grant.",
+        "Use subagent_start for one fresh task and subagent_start_many for one or two fresh read-only tasks.",
+        "For an owned completed scout/research, reviewer/research or implementer/project source, use the single-task subagent_followup tool. Implementers require the selected active scope grant. Follow-ups inherit the verified frozen source model, thinking and workspace.",
         "Every fresh startup task requires an explicit model and one-line summary. Omit thinking to keep the selected model default.",
-        "While an owned RPC scout/research job is running, use subagent_send with jobId, stable messageId and message. It supplements the frozen task; ACK is not processing and messages never change goal authority.",
-        "Only bound startup tools accept goalBinding. Never infer a binding or put top-level single-task fields on a many-task tool.",
+        "While an owned RPC scout/research job is running, use subagent_send with jobId, stable messageId and message. It supplements the frozen task; ACK is not processing.",
+        "Do not put top-level single-task fields on a many-task tool.",
         "Do not ask a subagent to invoke another agent.",
       ],
       parameters: options.parameters as any,
@@ -2793,8 +1930,7 @@ export function createMultiAgent(
       },
       renderCall(args, theme) {
         const tasks = options.shape.many ? args.tasks ?? [] : [args];
-        const mode = options.shape.bound ? "bound" : "ordinary";
-        let text = `${theme.fg("toolTitle", theme.bold(options.name))} ${theme.fg("accent", mode)}`;
+        let text = `${theme.fg("toolTitle", theme.bold(options.name))}`;
         if (options.shape.many) text += ` parallel (${tasks.length})`;
         for (const task of tasks) {
           const workspace = task.workspace ??
@@ -2822,33 +1958,17 @@ export function createMultiAgent(
     name: START_TOOL_NAMES[0],
     label: "Start Subagent",
     description:
-      "Start one ordinary persistent subagent. This request has no goal binding and does not inspect branch goal state.",
+      "Start one persistent subagent with an explicit model.",
     parameters: SubagentStartParams,
-    shape: { many: false, bound: false },
+    shape: { many: false },
   });
   registerStartupTool({
     name: START_TOOL_NAMES[1],
     label: "Start Many Subagents",
     description:
-      "Start one or two ordinary parallel read-only scout or reviewer subagents. This request has no goal binding.",
+      "Start one or two parallel read-only scout or reviewer subagents.",
     parameters: SubagentStartManyParams,
-    shape: { many: true, bound: false },
-  });
-  registerStartupTool({
-    name: START_TOOL_NAMES[2],
-    label: "Start Bound Subagent",
-    description:
-      "Start one persistent subagent with a required validated frozen binding to the active branch goal.",
-    parameters: SubagentStartBoundParams,
-    shape: { many: false, bound: true },
-  });
-  registerStartupTool({
-    name: START_TOOL_NAMES[3],
-    label: "Start Many Bound Subagents",
-    description:
-      "Start one or two parallel read-only scout or reviewer subagents, each with a required validated frozen binding to the active branch goal.",
-    parameters: SubagentStartManyBoundParams,
-    shape: { many: true, bound: true },
+    shape: { many: true },
   });
 
   pi.registerTool({
@@ -2857,16 +1977,16 @@ export function createMultiAgent(
     description: "Request cooperative interruption of an owned capable job of any role. Receipt distinguishes request, idle acknowledgement, verified stop and unconfirmed execution. Partial work remains on disk; no resume is performed.",
     executionMode: "sequential",
     parameters: Type.Object({ jobId: Type.String({ minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9-]*$" }) }, { additionalProperties: false }),
-    promptGuidelines: ["Use only jobId. Acknowledgement is not process-stop proof. Unconfirmed execution retains protection; explicit subagent abort remains the termination fallback. Stale goal work can be stopped."],
+    promptGuidelines: ["Use only jobId. Acknowledgement is not process-stop proof. Unconfirmed execution retains protection; explicit subagent abort remains the termination fallback."],
     async execute(_toolCallId, input, signal, _onUpdate, ctx) {
       if (!input || Object.keys(input).some(key => key !== "jobId") || typeof input.jobId !== "string" ||
           !/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(input.jobId)) throw new Error("Invalid fixed interrupt request");
-      bindGoalSession(ctx);
-      const captured = goalStore.capture();
+      bindSessionBranch(ctx);
+      const captured = branchFence.capture();
       const manager = ctx.sessionManager;
       const assertOwned = () => {
-        if (manager !== goalSessionManager || signal?.aborted) throw new Error("Interrupt branch changed or request aborted");
-        const branch = goalStore.assertCurrent(captured);
+        if (manager !== activeSessionManager || signal?.aborted) throw new Error("Interrupt branch changed or request aborted");
+        const branch = branchFence.assertCurrent(captured);
         const matches = [...collectBranchDelegation(branch).startedJobIds].filter(id => id.startsWith(input.jobId));
         if (matches.length !== 1) throw new Error("Interrupt source must be uniquely owned by this branch's retained launch result");
         return matches[0] as string;
@@ -2880,7 +2000,7 @@ export function createMultiAgent(
   pi.registerTool({
     name: "subagent_send",
     label: "Send Scout Message",
-    description: "Durably admit a supplemental message to an owned running RPC scout/research job. Accepted, delivered and processed are distinct runtime receipts; no authority or goal evidence changes.",
+    description: "Durably admit a supplemental message to an owned running RPC scout/research job. Accepted, delivered and processed are distinct runtime receipts; authority is unchanged.",
     executionMode: "sequential",
     parameters: SendParams,
     promptGuidelines: [
@@ -2890,12 +2010,12 @@ export function createMultiAgent(
     async execute(_toolCallId, input, signal, _onUpdate, ctx) {
       if (!input || Object.keys(input).some(key => !["jobId", "messageId", "message"].includes(key)) ||
           typeof input.jobId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(input.jobId)) throw new Error("Invalid fixed send request");
-      bindGoalSession(ctx);
-      const captured = goalStore.capture();
+      bindSessionBranch(ctx);
+      const captured = branchFence.capture();
       const manager = ctx.sessionManager;
       const assertOwned = () => {
-        if (manager !== goalSessionManager || signal?.aborted) throw new Error("Message branch changed or request aborted");
-        const branch = goalStore.assertCurrent(captured);
+        if (manager !== activeSessionManager || signal?.aborted) throw new Error("Message branch changed or request aborted");
+        const branch = branchFence.assertCurrent(captured);
         const matches = [...collectBranchDelegation(branch).startedJobIds].filter(id => id.startsWith(input.jobId));
         if (matches.length !== 1) throw new Error("Message source must be uniquely owned by this branch's retained launch result");
         return matches[0] as string;
@@ -2904,14 +2024,8 @@ export function createMultiAgent(
       const source = readMessageSource(id);
       const receipt = await sendJobMessage(source, input, (current, retry) => {
         if (assertOwned() !== id) throw new Error("Message source ownership changed");
-        // A duplicate is an observation, not a fresh dispatch against today's goal.
-        if (!retry && current.goalBinding) {
-          const binding = validateGoalBinding(current.goalBinding);
-          const goal = readGoalState();
-          if (!goal || goal.status !== "active" || goal.goalId !== binding.goalId || goal.revision !== binding.goalRevision) {
-            throw new Error("Message requires the current active frozen goal revision");
-          }
-          bindGoalDispatch(goal, { ...binding, expectedRevision: binding.goalRevision });
+        if (!retry && current.goalBinding !== undefined) {
+          throw new Error("New messages to a legacy goal-bound job are unavailable");
         }
         return { parentSessionId: manager.getSessionId(), jobId: id,
           ...(current.goalBinding ? { goalId: current.goalBinding.goalId, goalRevision: current.goalBinding.goalRevision, requirementIds: current.goalBinding.requirementIds } : {}) };
@@ -2921,53 +2035,43 @@ export function createMultiAgent(
     },
   });
 
-  for (const kind of ["followup", "resume"] as const) for (const bound of [false, true]) {
+  for (const kind of ["followup", "resume"] as const) {
     const followup = kind === "followup";
     const readSource = followup ? readFollowupSource : readResumeSource;
     const operation = followup ? "Follow-up" : "Resume";
     pi.registerTool({
-      name: `subagent_${kind}${bound ? "_bound" : ""}`,
-      label: followup ? (bound ? "Follow Up Bound Subagent" : "Follow Up Subagent") : (bound ? "Resume Bound Interrupted Subagent" : "Resume Interrupted Subagent"),
+      name: `subagent_${kind}`,
+      label: followup ? "Follow Up Subagent" : "Resume Interrupted Subagent",
       description: followup
         ? "Fork one owned completed scout/research, reviewer/research or implementer/project job with a fresh task. Implementers need an active scope grant. Inherit exact role, model, thinking and current workspace; preserve source history and results."
         : "Fork an owned, confirmed interrupted job into a new execution with a fresh task. Implementers need an active scope grant. Derive exact role, model, thinking and existing workspace from verified source records. Never replay historical tools or restore process memory.",
       executionMode: "sequential",
-      parameters: (followup ? (bound ? FollowupBoundParams : FollowupParams) : (bound ? ResumeBoundParams : ResumeParams)) as any,
+      parameters: (followup ? FollowupParams : ResumeParams) as any,
       promptGuidelines: [
         followup ? "Supply only source jobId, fresh task and summary. New completed reviewer/implementer sources require verified normal completion, inactive execution and complete paired history. Legacy completed scouts remain supported."
           : "Supply only source jobId, fresh task and summary. Resume requires retained current-branch launch ownership, confirmed stopped execution and complete paired history.",
-        bound ? "Supply a fresh current goalBinding; old acceptance is historical." : "Only unbound sources are eligible; this tool never reads goal state.",
         "Partial workspace changes remain. Reinspect current files and rerun relevant verification; use an active scope grant for implementer work.",
       ],
       async execute(_toolCallId, input: any, signal, _onUpdate, ctx) {
-        const allowed = new Set(["jobId", "task", "summary", ...(bound ? ["goalBinding"] : [])]);
+        const allowed = new Set(["jobId", "task", "summary"]);
         if (!input || Object.keys(input).some(key => !allowed.has(key)) ||
             typeof input.jobId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(input.jobId) ||
-            typeof input.task !== "string" || !input.task.trim() || typeof input.summary !== "string" || !input.summary.trim() ||
-            (bound && !input.goalBinding)) throw new Error(`Invalid fixed ${kind} request`);
-        bindGoalSession(ctx);
+            typeof input.task !== "string" || !input.task.trim() || typeof input.summary !== "string" || !input.summary.trim()) throw new Error(`Invalid fixed ${kind} request`);
+        bindSessionBranch(ctx);
         ensureParentTask(ctx);
         const parentToken = parentTasks.registerPending({ role: "continuation", summary: input.summary });
         try {
-        const captured = goalStore.capture();
+        const captured = branchFence.capture();
         const manager = ctx.sessionManager;
         const assertOwned = () => {
-          if (manager !== goalSessionManager || signal?.aborted) throw new Error(`${operation} branch changed or request aborted`);
-          const branch = goalStore.assertCurrent(captured);
+          if (manager !== activeSessionManager || signal?.aborted) throw new Error(`${operation} branch changed or request aborted`);
+          const branch = branchFence.assertCurrent(captured);
           const matches = [...collectBranchDelegation(branch).startedJobIds].filter(id => id.startsWith(input.jobId));
           if (matches.length !== 1) throw new Error(`${operation} source must be uniquely owned by a current-branch retained launch result`);
           return matches[0] as string;
         };
         const id = assertOwned();
-        const freshBinding = () => {
-          if (!bound) return undefined;
-          const goal = readGoalState();
-          if (!goal) throw new Error("goalBinding requires an active branch goal");
-          return bindGoalDispatch(goal, input.goalBinding) as GoalBinding;
-        };
-        const binding = freshBinding();
         const source = await readSource(id);
-        if (!bound && source.snapshot.job.goalBinding !== undefined) throw new Error(`Ordinary ${kind} accepts only an unbound source`);
         const task = normalizeTask({ agent: source.snapshot.job.agent, workspace: source.snapshot.job.mode,
           task: input.task, summary: input.summary, model: source.model, thinking: source.thinking });
         if (task.agent === "implementer") assertImplementerTaskSafe(task.task);
@@ -2993,7 +2097,7 @@ export function createMultiAgent(
         if (gatedWorkspace && (typeof authorizationRoot !== "string" || !path.isAbsolute(authorizationRoot))) {
           throw new Error(`${operation} ${task.workspace} writable root metadata is unavailable`);
         }
-        const dispatchedTask: DelegatedTask = { ...task, goalBinding: binding };
+        const dispatchedTask: DelegatedTask = task;
         const authorizationContext = gatedWorkspace
           ? {
               summary: task.summary,
@@ -3003,12 +2107,10 @@ export function createMultiAgent(
               cwd: source.snapshot.job.cwd,
               writableRoot: authorizationRoot,
               workspacePlan,
-              goal: binding,
             }
           : undefined;
         const buildAuthorization = (
           current: Awaited<ReturnType<typeof readSource>>,
-          currentBinding: GoalBinding | undefined,
           actualCwd = current.snapshot.job.cwd,
         ) => ({
           kind: followup ? "followup" : "resume",
@@ -3021,11 +2123,10 @@ export function createMultiAgent(
             ...authorizationContext,
             cwd: fs.realpathSync(actualCwd),
             sourceFingerprint: current.fingerprint,
-            goal: currentBinding,
           },
         });
         const authorizationTicket = task.agent === "implementer"
-          ? await requestTaskAuthorization(ctx, buildAuthorization(source, binding), signal)
+          ? await requestTaskAuthorization(ctx, buildAuthorization(source), signal)
           : undefined;
         if (authorizationTicket) parentTasks.associatePending(parentToken, { family: ticketGrantFamily(authorizationTicket), role: task.agent });
         const jobId = createJobId();
@@ -3039,7 +2140,6 @@ export function createMultiAgent(
           if (current.fingerprint !== source.fingerprint) throw new Error(`${operation} source or current workspace changed before dispatch`);
           assertOwned();
           assertModel();
-          if (JSON.stringify(freshBinding()) !== JSON.stringify(binding)) throw new Error(`${operation} goal binding changed before dispatch`);
           assertResumeLaunchLeases([feasibilityLease, ...(implementerLeases ?? []), workspace?.lease].filter(Boolean) as LeaseHandle[], jobId);
           return current;
         };
@@ -3054,11 +2154,10 @@ export function createMultiAgent(
                 throw new Error(`${operation} prepared workspace is unavailable before dispatch`);
               }
               assertPreparedWorkspaceRoot(workspace, dispatchedTask.workspace, authorizationRoot, workspacePlan, source.snapshot.job.cwd);
-              const currentBinding = bound ? freshBinding() : undefined;
               if (signal?.aborted) throw new Error(`${operation} request aborted`);
               if (authorizationTicket) {
                 await checkTicketGrant(ctx, authorizationTicket, task.workspace);
-                taskAuthorization.consume(authorizationTicket, buildAuthorization(current, currentBinding, workspace.cwd));
+                taskAuthorization.consume(authorizationTicket, buildAuthorization(current, workspace.cwd));
               }
             }
           } catch (error) { dispatchError = error; throw error; }
@@ -3069,7 +2168,7 @@ export function createMultiAgent(
           if (authorizationTicket) {
             const current = await checkCurrent();
             await checkTicketGrant(ctx, authorizationTicket, task.workspace);
-            taskAuthorization.validate(authorizationTicket, buildAuthorization(current, freshBinding()));
+            taskAuthorization.validate(authorizationTicket, buildAuthorization(current));
           }
           // Legacy scout follow-up retains its historical workspace eligibility.
           workspace = followup && task.agent === "scout"
@@ -3086,10 +2185,6 @@ export function createMultiAgent(
           // Dispatch commits ownership. Cancellation or branch changes after it must
           // not turn a live job's retained launch receipt into a preflight error.
           const notes: string[] = [];
-          if (binding) {
-            try { await goalStore.mutate(current => attachGoalJob(asGoalState(current), snapshot.job.id, binding), captured); }
-            catch (error) { notes.push(`Goal association was not persisted: ${error instanceof Error ? error.message : String(error)}`); }
-          }
           return { content: [{ type: "text" as const, text: `Created ${followup ? "follow-up" : "resumed execution"} of ${id}: ${snapshotLine(snapshot)}` }],
             details: details("start", [snapshot], { notes }) };
         } finally {
@@ -3113,8 +2208,8 @@ export function createMultiAgent(
     label: "Subagent",
     description: [
       "Observe and control retained persistent scout, feasibility, reviewer, or implementer jobs.",
-      "Use subagent_start, subagent_start_many, subagent_start_bound, or subagent_start_many_bound for fresh tasks with an explicit model. For an owned completed scout/research, reviewer/research or implementer/project source, use the single-task subagent_followup for unbound work or subagent_followup_bound with a fresh current goalBinding. Implementer follow-ups require an active selected scope grant.",
-      "For a confirmed interrupted source with retained current-branch launch ownership and verified stopped execution, use subagent_resume for an unbound source or subagent_resume_bound with a fresh current goalBinding. Resume tools inherit the verified frozen source model, thinking and workspace.",
+      "Use subagent_start or subagent_start_many for fresh tasks with an explicit model. For an owned completed scout/research, reviewer/research or implementer/project source, use the single-task subagent_followup tool. Follow-ups inherit the verified frozen source model, thinking and workspace. Implementer follow-ups require an active selected scope grant.",
+      "For a confirmed interrupted source with retained current-branch launch ownership and verified stopped execution, use subagent_resume. Resume inherits the verified source model, thinking and workspace.",
       "Use status, wait, wait_many, result, abort, list, authorize, or stats to inspect and control retained jobs.",
       "In persistent TUI/RPC sessions, wait with omitted waitSeconds parks a standalone tool continuation until an event. Explicit waitSeconds and one-shot sessions retain bounded waiting (default 300 seconds). Observation never terminates a child. Completed output is automatically delivered once per active branch. Default running results withhold progress; use result/full only for deliberate diagnostics or rereads.",
       "Default list shows every active job and the five newest finished jobs; history and filters use pages of 20 (limit and offset supported).",
@@ -3123,18 +2218,18 @@ export function createMultiAgent(
       "Observe and control persistent background subagents",
     executionMode: "sequential",
     promptGuidelines: [
-      "Delegate for parallelism, context isolation, or independent review value, not complexity or file count alone. Use a dedicated startup tool when delegating: subagent_start for fresh ordinary single work, subagent_start_many for fresh ordinary read-only parallel work, subagent_start_bound for one fresh goal-bound task, or subagent_start_many_bound for fresh goal-bound read-only parallel work. For an owned completed scout/research, reviewer/research or implementer/project source, use the single-task subagent_followup for unbound work or subagent_followup_bound with a fresh current goalBinding. Keep simple commands, single-file lookups, and narrow tasks direct.",
+      "Delegate for parallelism, context isolation, or independent review value, not complexity or file count alone. Use a dedicated startup tool: subagent_start for a single task or subagent_start_many for one or two parallel read-only tasks. For an owned completed scout/research, reviewer/research or implementer/project source, use the single-task subagent_followup tool. Keep simple commands, single-file lookups, and narrow tasks direct.",
       "Do not duplicate broad exploration already delegated to a subagent; use subagent action=wait, action=wait_many, or action=result to consume its evidence, and keep parent read/bash for narrow checks, adjudication, and final verification.",
-      "For a confirmed interrupted source with retained current-branch launch ownership and verified stopped execution, use subagent_resume for an unbound source or subagent_resume_bound with a fresh current goalBinding. Resume tools inherit the verified frozen source model, thinking and workspace. Implementers require an active matching scope grant; reinspect partial work and rerun relevant verification.",
+      "For a confirmed interrupted source with retained current-branch launch ownership and verified stopped execution, use subagent_resume. Resume inherits the verified source model, thinking and workspace. Implementers require an active matching scope grant; reinspect partial work and rerun relevant verification.",
       "Every fresh startup task requires an explicit model and a one-line summary. Follow-up tools inherit the verified frozen exact source model. Omit thinking on fresh startup to preserve the selected model default.",
       "Use the implementer agent only with approved scope and an implementation brief including constraints, acceptance criteria, and verification commands; clear small authorized work may use an inline brief. Formal planning depends on material risk, design decisions, or undo cost. Existing explicit task authorization covers routine scoped edits, tests, accepted remediation, and known managed deployment without repeated per-file approval. Clarify missing authorization or material new scope; an audit-only request does not authorize implementation. Follow authoritative AGENTS.md safety and dependency rules.",
-      "Proposal or plan discussion never authorizes implementation. Use agent_plan_authorize for a ready local plan or agent_task_authorize for a structured lightweight task; one trusted decision covers the frozen scope until whole-task completion or revocation. Close the whole accepted work with agent_authorization (action complete) instead of asking the user to hand-close finished phases; it can only status/complete/revoke and never approves or widens. Implementer launches, follow-ups and resumes require the selected active project grant. Known shell and Python exploration remains subject to independent security and workspace conflict checks; it is not sandboxed. Parent native file writes require a matching scope. Memory writes retain their independent validation. Stop, ordinary settlement and goal progress do not revoke scope grants. Running execution and revocation are separate; retain workspace and stop-proof protections. Adjudicate findings before remediation; reviewers remain static and the parent independently verifies final results.",
+      "Proposal or plan discussion never authorizes implementation. Use agent_plan_authorize for a ready local plan or agent_task_authorize for a structured lightweight task; one trusted decision covers the frozen scope until whole-task completion or revocation. Close the whole accepted work with agent_authorization (action complete) instead of asking the user to hand-close finished phases; it can only status/complete/revoke and never approves or widens. Implementer launches, follow-ups and resumes require the selected active project grant. Known shell and Python exploration remains subject to independent security and workspace conflict checks; it is not sandboxed. Parent native file writes require a matching scope. Memory writes retain their independent validation. Stop and ordinary settlement do not revoke scope grants. Running execution and revocation are separate; retain workspace and stop-proof protections. Adjudicate findings before remediation; reviewers remain static and the parent independently verifies final results.",
       "Parent acceptance: the parent independently executes key final acceptance checks on the final working tree, including uncommitted changes, after active writer and reviewer conflicts clear. Child logs are evidence, not parent execution. Unrun required checks remain explicit gaps; avoid repeating full suites without changes or failures.",
       "Post-result exploration receives at most one advisory per user turn after four successful inspection results; it is not a hard limit. Denied calls do not consume the advisory budget.",
       "When wait or status reports a pending approval, use subagent action=authorize for that job; the tool itself asks the user and records a one-shot decision.",
       "For persistent TUI/RPC waits, omit waitSeconds to park the tool-only continuation until an event-driven wake. Explicit finite nonnegative values below 300 seconds, including 0 and fractions, use a 300-second observation deadline; values at or above 300 are preserved. JSON/print one-shot sessions use that fallback when omitted. stallSeconds independently defaults to 600, and 0 disables inactivity. Do not use short waits to narrate progress; follow UI status instead.",
       "Use action=wait_many with one or two retained job IDs to park until a terminal/error, pending approval, changed receipt, or inactivity wake. Explicit finite waits retain the legacy baseline behavior. A completed result is automatically delivered once per active branch as a bounded preview; use action=result with view=full for deliberate diagnostics or rereads.",
-      "Use subagent_send for supplemental messages to an owned running RPC scout/research job. Supply only jobId, messageId and message. Stable IDs make identical retries observations, including after close. Accepted means durable admission; delivered means exact user-message correlation; processed means a successful subsequent runtime turn, not semantic obedience. Failed/unknown outcomes retain last-confirmed progress. Do not replay uncertain messages. Bound sends require the current frozen goal revision and never accept evidence.",
+      "Use subagent_send for supplemental messages to an owned running RPC scout/research job. Supply only jobId, messageId and message. Stable IDs make identical retries observations, including after close. Accepted means durable admission; delivered means exact user-message correlation; processed means a successful subsequent runtime turn, not semantic obedience. Failed/unknown outcomes retain last-confirmed progress. Do not replay uncertain messages. New messages to legacy-bound running jobs are unavailable.",
       "Use action=stats to inspect unique child usage from this active parent branch. It is separate from footer accounting.",
       "Use subagent action=abort only after inspecting the job and deciding it should be stopped; cancelling a wait does not stop the child.",
       "Use subagent action=list with role to filter retained jobs by delegated role.",
@@ -3146,7 +2241,7 @@ export function createMultiAgent(
     async execute(toolCallId, rawParams, signal, onUpdate, ctx) {
       const params = rawParams as SubagentParamsType;
       const action = params.action;
-      bindGoalSession(ctx);
+      bindSessionBranch(ctx);
 
       const normalPersistentWait =
         (action === "wait" || action === "wait_many") &&
@@ -3178,13 +2273,6 @@ export function createMultiAgent(
             // after the selected child wakes the parent.
             parentTaskView.update(ctx, parentTasks.task(), await parentTasks.snapshots());
             const deliveries = await completedResultDeliveries(observation.snapshots, ctx.sessionManager.getBranch());
-            const currentGoal = readGoalState();
-            for (const delivery of deliveries) {
-              const snapshot = observation.snapshots.find((candidate) => candidate.job.id === delivery.jobId);
-              if (snapshot && isRelatedGoalResult(currentGoal, snapshot)) {
-                scheduleGoalReminder(currentGoal, "related terminal result delivered");
-              }
-            }
             return {
               content: [{
                 type: "text" as const,
@@ -3279,15 +2367,6 @@ export function createMultiAgent(
           observation.snapshots,
           ctx.sessionManager.getBranch(),
         );
-        const currentGoal = readGoalState();
-        for (const delivery of deliveries) {
-          const snapshot = observation.snapshots.find(
-            (candidate) => candidate.job.id === delivery.jobId,
-          );
-          if (snapshot && isRelatedGoalResult(currentGoal, snapshot)) {
-            scheduleGoalReminder(currentGoal, "related terminal result delivered");
-          }
-        }
         return {
           content: [
             {
@@ -3358,15 +2437,6 @@ export function createMultiAgent(
           observation.snapshots,
           ctx.sessionManager.getBranch(),
         );
-        const currentGoal = readGoalState();
-        for (const delivery of deliveries) {
-          const snapshot = observation.snapshots.find(
-            (candidate) => candidate.job.id === delivery.jobId,
-          );
-          if (snapshot && isRelatedGoalResult(currentGoal, snapshot)) {
-            scheduleGoalReminder(currentGoal, "related terminal result delivered");
-          }
-        }
         return {
           content: [
             {
@@ -3399,24 +2469,7 @@ export function createMultiAgent(
         const view = params.view ?? "summary";
         const diagnosticResult =
           view === "full" || !["queued", "running"].includes(result.job.state);
-        let text = formatResultContent(result, boundedOutput, view);
-        const currentGoal = readGoalState();
-        const relatedGoalResult = isRelatedGoalResult(currentGoal, result);
-        if (
-          currentGoal &&
-          relatedGoalResult &&
-          TERMINAL_JOB_STATES.has(result.job.state)
-        ) {
-          scheduleGoalReminder(currentGoal, "related terminal result retrieved");
-          text += [
-            "",
-            "Goal relationship:",
-            `current goal revision: ${currentGoal.revision}`,
-            `dispatched goal revision: ${result.job.goalBinding?.goalRevision ?? "unknown"}`,
-            `remaining requirement IDs: ${pendingRequirementIds(currentGoal).join(", ") || "none"}`,
-            "Runtime completion is not accepted evidence; record explicit parent evidence or a disposition after review.",
-          ].join("\n");
-        }
+        const text = formatResultContent(result, boundedOutput, view);
         const {
           activities: _activities,
           nextCursor: _nextCursor,
@@ -3603,14 +2656,6 @@ export function createMultiAgent(
       return container;
     },
   });
-
-  for (const name of GOAL_TOOL_NAMES) {
-    const operation = goalToolOperation(name);
-    if (!operation || !GOAL_OPERATIONS.includes(operation as AgentGoalOperation)) {
-      throw new Error(`Invalid fixed goal tool contract: ${name}`);
-    }
-    registerFixedGoalTool(name, operation as AgentGoalOperation);
-  }
 
   pi.registerTool({
     name: "subagent_metrics",

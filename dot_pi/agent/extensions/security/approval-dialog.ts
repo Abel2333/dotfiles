@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { matchesKey, type Terminal, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 type ApprovalOptions = {
 	signal?: AbortSignal;
@@ -8,6 +8,11 @@ type ApprovalOptions = {
 };
 
 const MAX_HEIGHT_PERCENT = 88;
+
+// Keep approval details in Pi, and let Kitty decide whether it has focus.
+const KITTY_APPROVAL_NOTIFICATION =
+	"\x1b]99;o=unfocused:d=0;Pi \u2014 Approval required\x1b\\" +
+	"\x1b]99;p=body;Return to Pi to review the request.\x1b\\";
 
 function visibleControls(text: string): string {
 	// Show terminal and bidi controls literally so request data cannot spoof the review.
@@ -26,6 +31,7 @@ function visibleControls(text: string): string {
  * @param message Full preview text, or selector title in RPC when choices are supplied.
  * @param options Optional cancellation signal, decision labels and initial TUI choice.
  * @returns True only when the user explicitly confirms the approval choice.
+ * @remarks An interactive Kitty overlay requests a best-effort desktop notification on mount.
  */
 export async function confirmApproval(
 	ctx: Pick<ExtensionContext, "mode" | "hasUI" | "ui" | "signal">,
@@ -45,7 +51,9 @@ export async function confirmApproval(
 		}
 
 		const choices = options.choices ?? ["Deny", "Allow"];
+		let terminal: Terminal | undefined;
 		const approved = await ctx.ui.custom<boolean>((tui, theme, keybindings, done) => {
+			terminal = tui.terminal;
 			const body = new Text(visibleControls(message), 0, 0);
 			let selection = options.initialChoice === "approve" ? 1 : 0;
 			let start = 0;
@@ -167,6 +175,14 @@ export async function confirmApproval(
 				margin: { left: 1, right: 1 },
 			},
 			blocked: { kind: "permission", message: title },
+			onHandle: () => {
+				if (!terminal || signal?.aborted || !process.stdout.isTTY || !process.env.KITTY_WINDOW_ID) return;
+				try {
+					terminal.write(KITTY_APPROVAL_NOTIFICATION);
+				} catch {
+					// The dialog must remain usable even if the notification write fails.
+				}
+			},
 		});
 		return approved === true && !signal?.aborted;
 	} catch {

@@ -40,13 +40,9 @@ Operating rules:
    expanding scope or bypassing a guard.
 
 When a security rule requires approval, wait for the parent session to resolve it.
-Never work around a denied or timed-out request. `subagent`, all seven goal
-tools (`agent_goal`, `agent_goal_set`, `agent_goal_revise`, `agent_goal_record`,
-`agent_goal_reaccept`, `agent_goal_complete`, and `agent_goal_abandon`), and all
-eight launch tools (`subagent_start`, `subagent_start_many`,
-`subagent_start_bound`, `subagent_start_many_bound`, `subagent_followup`,
-`subagent_followup_bound`, `subagent_resume`, and `subagent_resume_bound`), plus `subagent_send` and `subagent_interrupt`, are excluded from child
-launches, so a child cannot orchestrate jobs or mutate branch goal state. `subagent_metrics` is available
+Never work around a denied or timed-out request. Orchestration and authorization
+tools are excluded from child launches, so a child cannot orchestrate jobs.
+`subagent_metrics` is available
 as a separate read-only aggregate reader; it does not grant orchestration,
 arbitrary file access, execution, network access, write access, or Git access.
 

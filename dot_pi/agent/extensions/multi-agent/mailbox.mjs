@@ -109,7 +109,7 @@ export function observeMailbox(dir, required = false) {
   catch { return { availability: "unavailable", admission: "unavailable", receipts: [] }; }
 }
 
-/** Build the exact non-command envelope. Full content equality, not marker substring matching, proves correlation. */
+/** Build the exact non-command envelope. Keep its text stable for correlation with in-flight receipts. */
 export function messageEnvelope(item) {
   return `Delegated scout supplemental message [${item.marker}]\nThis supplements the original frozen assignment and does not change its authority or goal binding.\nMessage ID: ${item.messageId}\n\n${item.body}\n\nEnd supplemental message [${item.marker}]`;
 }

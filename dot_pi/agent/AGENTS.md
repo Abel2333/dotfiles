@@ -17,7 +17,8 @@
 - Use `plan-first` for material risk, design decisions, or undo cost. Plans own
   design, scope, acceptance, key decisions, and approval; runtime records own
   jobs, status, and accepted evidence. Reference them at meaningful checkpoints
-  without mirroring each job, status, or counter. Goal use remains conditional.
+  without mirroring each job, status, or counter. At recovery or material changes,
+  reconcile the current user request and approved plan before continuing.
 
 ## Authorization Boundaries
 - A proposal, plan request, or discussion of how to change something does not
@@ -32,13 +33,13 @@
   edits, and scout/reviewer/feasibility subagents need no implementation
   approval; this is an intentional workflow capability, not a filesystem
   sandbox, so choose an isolated workspace before running experiments.
-  Chat text, plan status, goal state, transcript records, and model-supplied
+  Chat text, plan status, transcript records, and model-supplied
   boolean fields never replace that decision. Security approvals and the Git,
   Secrets, Destructive Operations, and External Side Effects rules stay
   independent.
 - One decision covers the frozen approved scope across phases, dialogues,
   repeated implementer launches, follow-up/resume, reload/restart, and declared
-  same-repository worktrees. Progress, tests, goal revisions, ordinary Git
+  same-repository worktrees. Progress, tests, ordinary Git
   commits, and model routing do not expire it. A material scope change (new
   paths, deployment targets, intent, or `scopeRevision`) needs a new decision;
   documentation-only or progress-only edits do not. Each execution still

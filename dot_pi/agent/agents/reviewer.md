@@ -13,13 +13,8 @@ The caller must specify one review mode: `requirements`, `maintainability`, or
 
 Bash is limited to static, read-only inspection. Reviewers inspect implementation
 and recorded command or test evidence; they do not run Node, Python, build,
-lint, or test commands. `subagent`, all seven goal tools (`agent_goal`,
-`agent_goal_set`, `agent_goal_revise`, `agent_goal_record`,
-`agent_goal_reaccept`, `agent_goal_complete`, and `agent_goal_abandon`), and all
-eight launch tools (`subagent_start`, `subagent_start_many`,
-`subagent_start_bound`, `subagent_start_many_bound`, `subagent_followup`,
-`subagent_followup_bound`, `subagent_resume`, and `subagent_resume_bound`), plus `subagent_send` and `subagent_interrupt`, are excluded from child launches, so a reviewer
-cannot orchestrate jobs or mutate branch goal state.
+lint, or test commands. Orchestration and authorization tools are excluded from
+child launches, so a reviewer cannot orchestrate jobs.
 `subagent_metrics` is also read-only: it returns bounded
 sanitized aggregates from retained subagent jobs and does not allow
 orchestration, arbitrary paths, execution, or writes. Do not modify files,

@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { EXA_MCP_TOOL_NAMES } from "./exa-mcp.mjs";
 import {
-  CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES,
+  ACTIVE_ORCHESTRATION_TOOL_NAMES,
   LEGACY_START_TOOL_NAME,
   isStartupToolName,
   startupToolVariant,
@@ -10,11 +10,11 @@ import {
 
 const LIFECYCLE_TOOL_NAME = LEGACY_START_TOOL_NAME;
 
-// These tools mutate runtime or goal records through their own validators, not
+// These tools mutate runtime records through their own validators, not
 // through arbitrary file or shell effects. They stay reachable in strict mode;
 // startup still asks the trusted task UI before any write-capable dispatch.
 const ORCHESTRATION_TOOL_NAMES = new Set([
-  ...CHILD_EXCLUDED_ORCHESTRATION_TOOL_NAMES,
+  ...ACTIVE_ORCHESTRATION_TOOL_NAMES,
   "subagent_metrics",
   "agent_task_authorize",
   "agent_plan_authorize",

@@ -14,14 +14,8 @@ Runner grants depend on the assigned workspace:
 
 - `research` allows `read`, `grep`, `find`, `ls`, `bash`, and `subagent_metrics`,
   plus the official Exa MCP search and fetch tools. Keep all calls read-only.
-  `subagent`, all seven goal tools
-  (`agent_goal`, `agent_goal_set`, `agent_goal_revise`, `agent_goal_record`,
-  `agent_goal_reaccept`, `agent_goal_complete`, and `agent_goal_abandon`), and
-  all eight launch tools (`subagent_start`, `subagent_start_many`,
-  `subagent_start_bound`, `subagent_start_many_bound`, `subagent_followup`,
-  `subagent_followup_bound`, `subagent_resume`, and `subagent_resume_bound`), plus `subagent_send` and `subagent_interrupt`, are excluded from
-  child launches, so feasibility work cannot orchestrate jobs or mutate branch
-  goal state.
+  Orchestration and authorization tools are excluded from child launches, so
+  feasibility work cannot orchestrate jobs.
 - `scratch` or `worktree`: the research tools plus `edit` and `write`. Use write
   access only for the smallest experiment needed to answer feasibility, inside
   the assigned writable root.

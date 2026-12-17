@@ -124,14 +124,13 @@ export function formatTaskAuthorizationRequest(request, options = {}) {
     "Task brief:",
     request.task,
     "",
-    "The task brief above is the complete frozen scope, constraints, non-goals, verification, and any finalization/deployment wording. The runtime does not infer omitted scope from chat, plans, goals, or model fields.",
+    "The task brief above is the complete frozen scope, constraints, non-goals, verification, and any finalization/deployment wording. The runtime does not infer omitted scope from chat, plans, or model fields.",
   ].filter((line) => line !== undefined);
 
   const context = request.context && typeof request.context === "object" ? request.context : {};
   const contextLabels = {
     summary: "Summary",
     thinking: "Thinking",
-    goal: "Goal binding",
     repository: "Repository",
     gitStatus: "Current Git status",
     sourceJobId: "Source job",
@@ -170,8 +169,8 @@ export function formatTaskAuthorizationRequest(request, options = {}) {
     "Execution capability is honest about its limits: approved shell or Python calls can write outside declared file scopes. This gate controls tool entry; it is not an operating-system sandbox.",
     "Independent security approvals, Git rules, secret handling, destructive-operation rules, and external-side-effect rules still apply. Git commands require explicit execute authorization instead of a read-only exception.",
     "",
-    "Validity: one execution of this frozen request only. A new launch, follow-up or resume, a changed task/model/role/root/workspace/goal/lifecycle identity, a session/reload/fork/tree/mode transition, or /agent-task revoke requires a new trusted decision.",
-    "Only the trusted selection below grants permission. Chat text, plan status, goal state, transcript records, and model-supplied approval fields never substitute for it.",
+    "Validity: one execution of this frozen request only. A new launch, follow-up or resume, a changed task/model/role/root/workspace/lifecycle identity, a session/reload/fork/tree/mode transition, or /agent-task revoke requires a new trusted decision.",
+    "Only the trusted selection below grants permission. Chat text, plan status, transcript records, and model-supplied approval fields never substitute for it.",
   );
   return lines.join("\n");
 }
@@ -243,7 +242,7 @@ function publicRequest(entry) {
  *   callback; only its literal true admits a request. It receives the frozen
  *   full request and {requestId, signal, ui}.
  * @param {function(string): object} [options.identity] Runtime lifecycle identity
- *   such as session/branch generation, goal status and checkout identity for the
+ *   such as session/branch generation and checkout identity for the
  *   request root. It is captured with every request and re-read at consumption
  *   and parent-effect checks.
  * @returns {object} Request, validate, consume, discard, allowsParent, status, invalidate,

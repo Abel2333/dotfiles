@@ -158,32 +158,6 @@ async function makeRuntimeDirs(
   return dirs;
 }
 
-async function writeFrozenGoalContext(options: {
-  dirs: Record<string, string>;
-  jobId: string;
-  task: DelegatedTask;
-  workspace: PreparedWorkspace;
-}): Promise<string | undefined> {
-  const { dirs, jobId, task, workspace } = options;
-  if (!task.goalBinding) return undefined;
-  const contextPath = path.join(dirs.runtimeRoot, "goal-context.json");
-  const context = {
-    version: 1,
-    jobId,
-    role: task.agent,
-    workspace: task.workspace,
-    sourceRoot: workspace.sourceRoot,
-    writableRoot: workspace.writableRoot ?? "",
-    assignment: task.task,
-    binding: task.goalBinding,
-  };
-  await fs.promises.writeFile(contextPath, `${JSON.stringify(context, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o400,
-  });
-  return contextPath;
-}
-
 export async function prepareAgentLaunch(options: {
 
   jobId: string;
@@ -211,12 +185,6 @@ export async function prepareAgentLaunch(options: {
   const dirs = await makeRuntimeDirs(jobDir);
   await fs.promises.mkdir(sessionDir, { recursive: true, mode: 0o700 });
 
-  const goalContextPath = await writeFrozenGoalContext({
-    dirs,
-    jobId,
-    task,
-    workspace,
-  });
   const planGrant = options.planGrant ? validatePlanGrant(options.planGrant) : undefined;
   const planGrantContextPath = planGrant
     ? await writePlanGrantContext(dirs.runtimeRoot, {
@@ -233,7 +201,7 @@ export async function prepareAgentLaunch(options: {
     await fs.promises.writeFile(snapshotPath!, followup.bytes, { flag: "wx", mode: 0o400 });
   }
   const currentAssignment = followup
-    ? `\n# Current follow-up assignment\nAll inherited tasks, goal bindings, and acceptance records are historical context only. The assignment below and this run's runtime goal context are authoritative. External processes and Python kernel memory are not restored.\nTask: ${task.task}\n${task.goalBinding ? "Use only the current runtime goal binding." : "This run is unbound; no historical goal binding authorizes this task."}\n`
+    ? `\n# Current follow-up assignment\nAll inherited assignments and acceptance records are historical context only. The assignment below is authoritative. External processes and Python kernel memory are not restored.\nTask: ${task.task}\n`
     : "";
   const continuationInstructions = followup
     ? `\n# Fresh continuation authority\nThis is a new execution ${options.resume ? "after confirmed interruption" : "after completed work"}. Historical tool calls are context only; never automatically replay them. Old per-execution tickets, reminders, reviewer verdicts and test results are historical and do not authorize new scope. ${planGrant ? "The current runtime-provided active scope grant authorizes this continuation within its approved scope and remains subject to its guards and independent security rules. " : "No scope grant is provided by this runtime; historical approvals do not grant authority. "}Inspect the current files and rerun relevant verification for this assignment within your role's permissions. Reviewers remain static/read-only and identify checks for the parent or implementer to rerun. Scouts never execute tests. ${options.resume || task.agent !== "scout" ? "The workspace was checked using bounded current metadata, not a historical content snapshot. " : ""}Ignored/unobserved content and external editors are not controlled by participating-agent leases. Python kernels, processes and external state are not restored. Finalized aborted/error partial assistant text and thinking may be omitted by provider conversion.\n`
@@ -299,7 +267,6 @@ export async function prepareAgentLaunch(options: {
       PI_MULTI_AGENT_JOB_ID: jobId,
       PI_MULTI_AGENT_CONTROL_DIR: jobDir,
       PI_MULTI_AGENT_FOLLOWUP: followup ? "1" : "",
-      PI_MULTI_AGENT_GOAL_CONTEXT_PATH: goalContextPath ?? "",
       PI_PLAN_GRANT_CONTEXT_PATH: planGrantContextPath ?? "",
       PI_PLAN_GRANT_STORE_DIR: planGrant?.storeDir ?? "",
       PI_SECURITY_APPROVAL_DIR:

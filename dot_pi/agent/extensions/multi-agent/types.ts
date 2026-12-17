@@ -80,7 +80,7 @@ export interface PreparedWorkspace {
   borrowed?: boolean;
 }
 
-export interface GoalBinding {
+interface LegacyGoalBinding {
   version: 1;
   goalId: string;
   goalRevision: number;
@@ -97,7 +97,6 @@ export interface DelegatedTask {
   model: string;
   workspace: WorkspaceMode;
   thinking?: ThinkingLevel;
-  goalBinding?: GoalBinding;
 }
 
 export interface CurrentToolSnapshot {
@@ -198,7 +197,8 @@ export interface SubagentJobRecord {
   abortRequestedAt?: string;
   workspace?: WorkspaceRecord;
   leases?: LeaseReference[];
-  goalBinding?: GoalBinding;
+  // Keep the original on-disk key because continuation fingerprints include it.
+  goalBinding?: LegacyGoalBinding;
   planGrant?: PlanGrant;
   continuation?: ContinuationProvenance;
   interruptCapability?: 1;

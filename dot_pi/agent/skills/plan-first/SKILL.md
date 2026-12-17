@@ -94,8 +94,7 @@ Approval freezes a scope snapshot keyed by `workId` and project identity and is
 reused across phases, dialogues, repeated implementer launches,
 follow-up/resume, reload/restart, and declared same-repository worktrees. Workflow
 metadata is presentation only: a metadata-only light-to-plan upgrade reuses the
-same decision, and the snapshot keeps its original kind. Progress, tests, goal
-revisions, ordinary commits, and model routing do not expire it; only a material
+same decision, and the snapshot keeps its original kind. Progress, tests, ordinary commits, and model routing do not expire it; only a material
 scope change or `scopeRevision` bump needs a new decision. Each execution still
 revalidates its actual workspace, model, leases, root and checkout. Child native
 writes are checked against the propagated approved scope plus existing role/root
@@ -111,40 +110,20 @@ pending amendment), and stops only that family's jobs through the existing
 control/interrupt/abort proof path, reporting unverified stops as unconfirmed.
 Call the model-only `agent_authorization({action, kind, workId})` tool to close
 the whole work at acceptance; it can only status/complete/revoke and never
-approves, widens or prompts. Chat text, plan status, goal state, transcript
+approves, widens or prompts. Chat text, plan status, transcript
 records, and model-supplied booleans are not approval.
 Git verification commands need explicit execute authorization. Verified
 `memory_search` and official Exa MCP search and fetch calls remain read-only.
 `memory_save` is a native durable write through its own content and safety
 validators. Other file and execution effects still require authorization.
 
-## 4. Goal Continuity When Available
+## 4. Continuity Across Recovery
 
-When the loaded multi-agent extension exposes the read-only `agent_goal` query and
-fixed `agent_goal_*` mutation tools, and a planned task may span long tool loops, compaction, branches, or delegated
-handoffs, include conditional goal continuity in the plan:
-
-- The parent creates an explicit branch-local goal after approval, with a
-  current objective, constraints, stable requirement IDs, and an optional plan
-  reference. Do not infer it from the newest user message or a child summary.
-- Planned direct work can use the goal workflow with zero child jobs: use
-  `agent_goal_record` to record actual file, artifact, command, or test evidence
-  explicitly, query `agent_goal` for a final audit, then use
-  `agent_goal_complete` only after every current requirement has accepted
-  evidence.
-- A revision requires the expected current revision and clears current
-  acceptance while preserving audit history. Requirement IDs must not be
-  reused for unrelated work.
-- Plans own design, scope, acceptance, key decisions, and approval. Runtime goal
-  and job records own execution status and accepted evidence. At meaningful
-  checkpoints, reference the goal ID/revision and relevant runtime evidence,
-  blockers, or decisions without mirroring every job, status, or counter.
-  Goal tools and context hooks never write the plan or a separate todo file.
-- Direct and strict/delegated mode changes retain branch goal state; goal use
-  does not itself launch a child or alter delegation guards.
-
-Use this section only when the extension is loaded. The plan must not claim
-that an unloaded extension provides goal state or reminders.
+Plans own design, scope, acceptance, key decisions, and approval. Retained jobs
+provide execution observations. At a material change, compaction, branch change,
+or recovery point, reconcile the current user request and approved plan before
+continuing. Record concrete verification and decisions at meaningful checkpoints
+without mirroring every job, status, or counter.
 
 ## 5. Hand Off Delegated Delivery
 

@@ -67,20 +67,15 @@ A budget is a maximum, not a mandate. Omit roles that do not add evidence.
 
 Every delegated task in a fresh startup request must include an explicit
 `model` value. It may be the same as the parent session model; do not omit it to
-request implicit inheritance. Use `subagent_start` for ordinary single work,
-`subagent_start_many` for ordinary one-or-two-task read-only work,
-`subagent_start_bound` for a single required goal-bound task, and
-`subagent_start_many_bound` for one or two required goal-bound read-only tasks.
+request implicit inheritance. Use `subagent_start` for single work and
+`subagent_start_many` for one-or-two-task read-only work.
 The lifecycle `subagent` tool does not start jobs.
 
 For a fresh assignment after a completed scout/research, reviewer/research or
 implementer/project job, use `subagent_followup` with only its owned `jobId`, new
 `task`, and `summary`.
-Use `subagent_followup_bound` with those fields and a fresh current `goalBinding`
-when assigning goal requirements. Follow-up tools freeze the verified source
-model, thinking and workspace; they accept no model override. Ordinary follow-up
-requires an unbound source. Bound follow-up can use ordinary or bound sources,
-but historical binding and acceptance never authorize the new job. A new job
+Follow-up freezes the verified source model, thinking and workspace; it accepts
+no model override. Historical assignments and acceptance never authorize the new job. A new job
 and official Pi session fork preserve the source result; the parent reviews and
 accepts the new evidence independently. Completed sources require verified
 inactive execution and retained branch ownership. New completed reviewer/writer
@@ -94,17 +89,16 @@ static/read-only.
 Inspect current files; old verdicts, approvals and test results are background.
 Current dirty work is preserved. Pending follow-ups protect parent effects as
 unknown roles until a retained launch establishes the role. Dispatch commits
-ownership: later cancellation or branch/goal changes preserve the retained launch
-receipt; association failures become notes. Session history does not restore
+ownership: later cancellation or branch changes preserve the retained launch
+receipt. Session history does not restore
 Python kernels, processes, or external state and never replays tools. See
 [completed follow-up](../../extensions/multi-agent/README.md#completed-follow-up)
 for eligibility and history profiles.
 
 For a correction while an owned scout/research job is still running and RPC
 message-capable, use `subagent_send` with only `jobId`, stable `messageId`, and
-`message`. It supplements the frozen task and never changes model, workspace or
-goal binding. Bound jobs require their frozen goal revision and requirements
-still to match the active goal; ordinary jobs do not inspect goal state. Accepted
+`message`. It supplements the frozen task and never changes model or workspace.
+New messages to legacy-bound running jobs are unavailable. Accepted
 means durable admission, delivered means exact user-message correlation, and
 processed means a successful subsequent runtime turn, not semantic obedience.
 ACK alone is not processing. Inspect status/result receipts; identical retries
@@ -116,18 +110,16 @@ for limits and unsupported states.
 For cooperative stopping of an owned new-capability job of any role, use
 `subagent_interrupt` with only `jobId`. Requested, acknowledged, stopped and
 unconfirmed are distinct receipts; an ACK or terminal job label does not prove
-process stop. Stale goal tasks remain stoppable. Unconfirmed execution retains
+process stop. Unconfirmed execution retains
 protection; the existing explicit abort action is the verified termination
 fallback. Preserve partial files and experiment artifacts. Every child excludes
 `subagent_interrupt`. See
 [cooperative interruption](../../extensions/multi-agent/README.md#cooperative-interruption).
 
 For new work after confirmed interruption, use `subagent_resume` with only owned
-`jobId`, fresh `task` and `summary`, or `subagent_resume_bound` with a fresh current
-`goalBinding`. The source fixes role, exact model/thinking, mode and existing
+`jobId`, fresh `task` and `summary`. The source fixes role, exact model/thinking, mode and existing
 workspace. All six supported role/mode pairs are eligible only with verified
-stopped execution, complete safe history and released source resources. Ordinary
-resume requires an unbound source and never reads goal state. Old per-execution
+stopped execution, complete safe history and released source resources. Old per-execution
 tickets, acceptance, verdicts and tests are historical; the current runtime's
 active scope grant can authorize the continuation within its approved scope.
 Reinspect current files and rerun relevant verification. Resume creates a new execution and official session fork,
@@ -150,49 +142,20 @@ Choose the value in this order:
 4. The parent session model.
 
 These sources help choose the value, but the selected value must still be
-passed explicitly at `subagent_start.model` or `subagent_start_bound.model` for
-a single task, and in every `tasks[].model` item for `subagent_start_many` or
-`subagent_start_many_bound`. Treat a missing, unreadable, malformed, or invalid
+passed explicitly at `subagent_start.model` for a single task, and in every
+`tasks[].model` item for `subagent_start_many`. Treat a missing, unreadable,
+malformed, or invalid
 routing profile as absent.
 Never assume a provider or model is installed. Do not encode a model in generic
 agent definitions.
 
-## Goal-Bound Dispatch
+## Continuity
 
-When the loaded multi-agent extension has an active branch goal, delegated work
-adds a bounded handoff without changing the existing role, approval, lease, or
-workspace rules:
-
-- The parent uses `subagent_start_bound` for one bound task or
-  `subagent_start_many_bound` for one or two bound read-only tasks. Every bound
-  task includes required `goalBinding` with the expected current goal revision,
-  relevant stable requirement IDs, a concise child-owned assignment,
-  constraints, and completion conditions. Ordinary `subagent_start` and
-  `subagent_start_many` never carry a binding or inspect goal state. The full
-  approved task remains in the delegated task itself.
-- The extension validates the binding before launch and freezes it in optional
-  job metadata and that child's private runtime context. A later root-goal
-  revision does not steer a running child.
-- Only a retained successful fixed launch result, including follow-up and resume, on the active branch
-  establishes job ownership. Historical retained `subagent` `action: "start"`
-  results remain readable for compatibility; goal metadata, lifecycle
-  observations, send receipts, historical `agent_goal` queries, and fixed goal mutation results
-  neither create ownership nor let a foreign job ID pass evidence validation.
-- A terminal job is an observation, not requirement acceptance. After result
-  review, the parent records an explicit accepted, rejected, or superseded
-  disposition and any accepted evidence. An older dispatched result requires
-  an explicit `agent_goal_reaccept` request against the current revision; the
-  adapter reads its source revision from the validated job binding rather
-  than accepting a model-supplied revision number.
-- Plans own design, scope, acceptance, key decisions, and approval. Runtime
-  records own jobs, status, and accepted evidence. The parent references runtime
-  records in the existing plan at meaningful checkpoints without mirroring each
-  job, status, or counter. Do not create a second todo document or background
-  plan writer.
-
-This skill covers the delegated additions only. A direct task may use goal
-state, direct evidence, final audit, and completion with zero child jobs; it
-does not need to load `delegated-delivery` merely to use that workflow.
+Only a retained successful launch result on the active branch establishes job
+ownership. Historical launch receipts remain readable; observations and message
+receipts do not establish ownership. Review terminal results and record concrete
+verification against the approved plan. At material changes or recovery points,
+reconcile the current user request and plan before continuing.
 
 ## Dispatch Rules
 
@@ -233,9 +196,8 @@ does not need to load `delegated-delivery` merely to use that workflow.
   that family's jobs through the existing control/interrupt/abort proof path,
   reporting unverified stops as unconfirmed. Do not claim rollback.
 - Give every delegate a specific question, approved scope, constraints, expected
-  evidence, and stopping condition. Choose the fixed startup tool from whether
-  the task is ordinary or bound and single or one-to-two read-only parallel; do
-  not encode that mode in optional fields.
+  evidence, and stopping condition. Choose the fixed startup tool for a single
+  task or one-to-two read-only parallel tasks.
 - A scout stops once the delegated question has sufficient evidence. It does not
   become a repository-wide audit.
 - A feasibility delegate returns a verdict, constraints, risks, a minimum viable

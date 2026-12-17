@@ -1,6 +1,14 @@
 LICENSE
 README.md
 
+**/test
+**/tests
+**/__tests__
+**/*.test.*
+**/*.spec.*
+**/test_*.py
+**/*_test.*
+
 # Test output and compile caches are source-local artifacts, not dotfiles.
 .pi-artifacts
 node-compile-cache

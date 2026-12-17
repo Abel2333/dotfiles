@@ -1,32 +1,21 @@
-# Multi-Agent Startup And Goal Continuity
+# Multi-Agent Startup And Continuity
 
-`multi-agent` can keep one explicit, branch-local goal alongside its existing
-subagent jobs. Goal state works in both `/agent-mode strict` and
-`/agent-mode direct`; changing that mode does not create, revise, complete, or
-abandon a goal, and it does not change job ownership or lifecycle.
-
-The goal feature is available only while this extension is loaded. It does not
-infer an objective from a user message, a title, or a child result.
+Use the approved plan and retained job observations to continue long tasks.
+At material changes and recovery points, reconcile the current user request and
+plan before proceeding.
 
 ## Startup Tools
 
-Startup and lifecycle control use separate fixed tools:
+| Tool | Request shape |
+| --- | --- |
+| `subagent_start` | One `agent`, `task`, `summary`, and `model`; optional `workspace` and `thinking`. |
+| `subagent_start_many` | `tasks` array with one or two scout or reviewer items. |
+| `subagent_followup` | Owned eligible completed source `jobId`, new `task`, and `summary`. |
+| `subagent_resume` | Owned confirmed interrupted source `jobId`, fresh `task`, and `summary`. |
 
-| Tool | Request shape | Goal behavior |
-| --- | --- | --- |
-| `subagent_start` | One root `agent`, `task`, `summary`, and `model`; optional `workspace` and `thinking` | Ordinary; no `goalBinding`, and it does not read branch goal state. |
-| `subagent_start_many` | Root `tasks` array with one or two scout or reviewer items | Ordinary read-only parallel work; no binding. |
-| `subagent_start_bound` | One root task plus required `goalBinding` | Requires an active goal, matching revision, and assigned requirement IDs. |
-| `subagent_start_many_bound` | Root `tasks` array with one or two scout or reviewer items, each with required `goalBinding` | Bound read-only parallel work. |
-| `subagent_followup` | Root `jobId`, new `task`, and `summary` | Unbound; accepts an owned completed unbound scout/research, reviewer/research or implementer/project source. |
-| `subagent_followup_bound` | Root `jobId`, new `task`, `summary`, and required fresh `goalBinding` | Validates the active goal anew; accepts eligible ordinary or bound completed sources. |
-| `subagent_resume` | Root `jobId`, fresh `task`, and `summary` | Unbound; accepts an owned, confirmed interrupted unbound source. |
-| `subagent_resume_bound` | Root `jobId`, fresh `task`, `summary`, and fresh `goalBinding` | Requires current goal authority independently of any historical binding or acceptance. |
-
-Every startup root is closed: a single tool cannot carry `tasks`, a many-tool
-cannot carry top-level task fields, ordinary tools cannot carry a binding, and
-bound tools do not infer or repair one. Each fresh startup task has an explicit
-`model`; follow-up and resume tools inherit the verified exact source model.
+Every startup root is closed: a single tool cannot carry `tasks`, and a many-tool
+cannot carry top-level task fields. Each fresh startup task has an explicit
+`model`; follow-up and resume inherit the verified exact source model.
 
 `subagent` is lifecycle-only: `status`, `wait`, `wait_many`, `result`, `abort`,
 `list`, `authorize`, and `stats`. It does not accept startup task fields or
@@ -44,7 +33,7 @@ need explicit user approval before editing. Strict mode separates two layers:
   effects, so choose an isolated workspace before running them.
 - **Formal implementation** needs a matching active scope grant: an implementer
   launch of any kind (fresh, follow-up, resume), or a parent native `write`/`edit`.
-  Chat text, a plan marked approved, goal state, transcript records, and
+  Chat text, a plan marked approved, transcript records, and
   model-supplied booleans never create a grant.
 
 The model chooses the workflow after normal orientation and states the choice in
@@ -98,7 +87,7 @@ lightweight task to a local plan with the same rights reuses the same snapshot
 and decision without another window, and the snapshot keeps its original kind.
 The grant stays active across phases, dialogues, new implementer launches,
 follow-up/resume work, reload, restart, and declared same-repository worktrees.
-Editing progress, tests, goals, or ordinary Git commits does not expire it. Only
+Editing progress, tests, or ordinary Git commits does not expire it. Only
 a changed `scopeRevision` or material scope needs a new decision; documentation
 or progress-only edits do not. `deploymentTargets` stay parent-only and never
 widen a child.
@@ -158,7 +147,7 @@ redirects, and parent-only deployment targets are denied. Shell/Python execution
 remains governed by the existing role and workspace contract and is explicitly
 not a file sandbox.
 
-Known orchestration and goal tools route to their own validators in strict mode.
+Known orchestration tools route to their own validators in strict mode.
 `memory_search`, `memory_inventory`, and verified Exa MCP search and fetch calls
 remain read-only. Feasibility and implementer jobs can use the same three Exa
 MCP tools after verifying the configured connection. Scouts and reviewers skip
@@ -203,10 +192,9 @@ results remain explicit diagnostics, including historical ownership totals.
 
 Use `subagent_interrupt({"jobId":"owned-job-id"})` for a new-capability job of
 any of the four roles. The only field is `jobId`, an exact owned ID or unique
-owned prefix on the current branch. Stop authorization does not require the
-job's frozen goal revision to remain current. Interrupt receipts do not create
-launch ownership or accept evidence. Identical retries observe the retained
-request; they never start replacement work.
+owned prefix on the current branch. Interrupt receipts preserve evidence of
+the stop request. Identical retries observe the retained request without
+starting replacement work.
 
 | Receipt state | Meaning |
 | --- | --- |
@@ -267,12 +255,10 @@ This is a closed tool with exactly those three fields. The ID may be an exact
 owned job ID or unique owned prefix. New messages require a current-branch launch
 result, scout/research role, verified live RPC execution and open admission.
 Queued, closing, terminal, foreign, unverified, old JSON jobs and other roles
-reject new messages. Ordinary jobs never inspect goal state. A bound job requires
-its original goal ID, revision and assigned requirements still to match the
-current active goal. Authorization is checked again inside the admission gate
-after asynchronous preparation. A later goal revision does not withdraw messages
-already admitted. Messages cannot replace the task, change model/workspace/goal
-binding, create launch ownership, or accept evidence.
+reject new messages. New messages to legacy-bound running jobs also fail closed.
+Authorization is checked again inside the admission gate after asynchronous
+preparation. Messages cannot replace the task, change model or workspace, or
+create launch ownership.
 
 | Receipt field | Observed meaning |
 | --- | --- |
@@ -297,7 +283,7 @@ and at most 1 MiB of serialized ledger data. IDs use 1-128 ASCII letters, digits
 or hyphens, starting with a letter or digit. Capacity overflow rejects without
 evicting idempotency records. Same ID and exact body return the existing receipt
 without another dispatch; different bodies reject. An identical retry remains a
-read-only observation after close, terminal state or a goal revision, provided
+read-only observation after close or terminal state, provided
 the source is still owned on this branch. Distinct IDs with identical bodies have
 separate envelopes, ordinals and receipts. New IDs never reopen a job.
 
@@ -332,7 +318,7 @@ it deliberately omits assistant prose and activity. Use `subagent` with
 output, the activity cursor, and retained public receipts, including older failures.
 Explicit status detail also retains all receipts. An invalid, missing or unsafe RPC
 mailbox appears as messaging metadata
-`unavailable`; retained job status/output and goal audits remain readable, while
+`unavailable`; retained job status/output remains readable, while
 new sends fail closed. Unavailable metadata contains no raw parse errors or
 message bodies and does not repeatedly wake a wait.
 
@@ -365,7 +351,7 @@ they are not restored and cannot create a new model turn.
 A successful wait automatically includes a bounded completed-job output preview once
 per active branch and identifies `action=result jobId=<id> view=full` for retained
 bounded output and activity when that preview is truncated. This delivery is
-observation only: it neither establishes job ownership nor accepts goal evidence.
+observation only. Launch receipts establish branch ownership.
 There is no generic RPC passthrough, team platform, writable-role messaging, or
 long-lived idle worker.
 
@@ -383,7 +369,7 @@ implementer/project job has normally completed on the current parent branch:
 ```
 
 `jobId` is a full retained ID or unique prefix among this branch's owned jobs.
-Neither follow-up tool accepts session paths, role/model/thinking overrides,
+The follow-up tool accepts no session paths, role/model/thinking overrides,
 workspace changes, batches, or running-agent messages. Completed feasibility is
 not supported. Every source requires verified inactive execution; new completed
 reviewer/research and implementer/project sources additionally require RPC
@@ -391,8 +377,8 @@ capability, a closed valid normal-completion stop seal with no interruption,
 inactive actual PID/start-token pairs, released source leases/control ownership,
 and matching frozen launch and RPC identity. Validation reads source records
 without reconciling them, recovering stale leases or manufacturing stop proof.
-Lifecycle lookups do not establish branch ownership. All eight launch tools are
-excluded from every child, alongside lifecycle and goal tools.
+Lifecycle lookups do not establish branch ownership. Launch, lifecycle and
+authorization tools are excluded from every child.
 
 The runner validates canonical retained storage and workspace, a single regular
 v3 session with matching identity/cwd, bounded history (16 MiB and 50,000 entries),
@@ -407,9 +393,8 @@ uses installed Pi's `--fork`, `--session-id`, and `--session-dir` to create a ne
 job/session. It rechecks source and branch authorization after asynchronous
 preparation, before dispatch. The original job, session, live output, activity,
 and result are preserved. Successful dispatch commits ownership: cancellation or
-branch/goal changes afterward preserve the successful retained launch receipt.
-A failed goal association is reported in receipt notes. Before dispatch, changed
-authority rejects and releases only new resources.
+branch changes afterward preserve the successful retained launch receipt.
+Before dispatch, changed authority rejects and releases only new resources.
 
 Legacy completed scouts retain their existing JSON parsing, `trimEnd`, missing
 final newline, content and regular-file hardlink tolerance. New completed roles
@@ -425,23 +410,15 @@ an active scope grant covering the assignment or accepted remediation, plus
 task-safety checks. Existing active scope can authorize a continuation without
 a new scope decision; new scope requires authorization. They acquire fresh canonical writer/capacity
 leases without stale ownership recovery. Both new completed roles use bounded current workspace
-observations and recheck source, workspace, branch, exact model/thinking, goal
-binding and new lease ownership immediately before dispatch. Dirty/current work
+observations and recheck source, workspace, branch, exact model/thinking and new lease ownership immediately before dispatch. Dirty/current work
 is preserved; no reset, stash or recreation is performed. Pending follow-ups
 protect parent writes and executable checks as an unknown role until a retained
 launch establishes the role. Actual active scouts remain independent/read-only.
 Historical tools are never replayed; every fork has a new runtime, approval owner,
 control directory and session.
 
-For goal work, call `subagent_followup_bound` with the same three fields and a
-fresh `goalBinding` in the format below under [Delegated Workflow](#delegated-workflow).
-The binding must match the current active goal and revision, even if the source
-was already bound or accepted. The new assignment and runtime binding override
-historical task instructions; old evidence and dispositions remain unchanged.
-The new result requires independent parent acceptance. Follow-up request context
-defensively removes any historical custom goal reminders before adding the fresh
-frozen assignment reminder. Normal reminders are request-local and are not
-persisted; this filtering also handles histories that contain custom copies.
+Historical custom reminders are removed from the request context when restoring
+old parent or child sessions. The new assignment is authoritative.
 
 Optional versioned `continuation` job metadata records the source IDs, inherited
 entry count, final inherited entry ID, and history digest. Result extraction and
@@ -466,15 +443,11 @@ interrupted and confirmed stopped:
 }
 ```
 
-Use `subagent_resume_bound` with those fields plus a fresh current `goalBinding`
-for goal work. Ordinary resume accepts only unbound sources and never reads goal
-state. Bound resume can use ordinary or bound sources; old evidence, acceptance,
-per-execution tickets, reviewer conclusions and test results remain historical.
-An active runtime-provided scope grant can still authorize the continuation within
-its approved scope. Both tools
-are launches for ownership, statistics and goal association. Pending resumes
-protect parent effects as an unknown role until their launch result resolves.
-Every child excludes both tools.
+Historical evidence, acceptance, per-execution tickets, reviewer conclusions and
+test results remain historical. An active runtime-provided scope grant can still
+authorize the continuation within its approved scope. Resume is a launch for
+ownership and statistics. Pending resumes protect parent effects as an unknown
+role until their launch result resolves. Every child excludes this tool.
 
 Supported pairs are scout/research, reviewer/research, implementer/project, and
 feasibility/research, scratch or worktree. The verified source fixes role, model,
@@ -527,7 +500,7 @@ collect no raw diffs or file-content snapshots. They do not establish equality
 with interruption-time files, observe all ignored content, follow symlinks, or
 control external editors. The new worker must inspect current files and rerun
 relevant verification. Read-only scout and static reviewer policies still apply.
-Branch ownership, source/control/history, model, goal, workspace and newly
+Branch ownership, source/control/history, model, workspace and newly
 acquired lease ownership are rechecked after asynchronous preparation before
 supervisor dispatch.
 
@@ -537,9 +510,8 @@ with offline providers verify the fork/RPC protocol only.
 
 ## Optional Thinking
 
-A `subagent_start` or `subagent_start_bound` request may opt into a child
-reasoning level with `thinking`. `subagent_start_many` and
-`subagent_start_many_bound` allow it independently on each task. Valid values
+A `subagent_start` request may opt into a child reasoning level with `thinking`.
+`subagent_start_many` allows it independently on each task. Valid values
 are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
 
 ```json
@@ -616,204 +588,27 @@ item; it does not trigger another model turn. Real `deny`, `ask`, and `log`
 rules take precedence over an advisory. In particular, `.env` reads through
 `grep` or `find` remain protected, and `rg --replace` remains denied.
 
-## Direct Workflow
+## Long Tasks And Historical Sessions
 
-A direct task does not need a child job or a goal. Use formal planning for material
-risk, design decisions, or undo cost; clear small authorized work may use inline
-scope and checks. When durable continuity is useful and the extension is loaded:
+Use the approved plan for scope, current phase, and acceptance. Reconcile it with
+new steering before dispatching or resuming work. At a material phase change or
+after session recovery, use the plan and retained job results to identify the
+remaining work. Verify against the requested outcome and record what actually
+ran. A direct task can use the same checkpoints with no delegated jobs.
 
-1. Create a goal with the agreed objective, constraints, and stable requirement
-   IDs.
-2. Do the authorized work directly.
-3. Record explicit file, artifact, command, or test evidence for each
-   requirement.
-4. Request a final audit, update the existing parent-owned plan checkpoint, and
-   complete the goal only after the audit is clear.
-
-Use fixed goal tools. `agent_goal` is the read-only query: call it with `{}`
-for an ordinary read, or with only `finalAudit: true` when preparing the final
-audit. Each mutation has its own closed root tool, so no call contains an
-operation selector, request wrapper, or another operation payload. Strict
-transports may use `null` only for documented optional fields.
-
-Create a goal with `agent_goal_set`:
-
-```json
-{
-  "goalId": "docs-refresh",
-  "objective": "Refresh the operator documentation.",
-  "constraints": ["Keep examples deterministic."],
-  "requirements": [
-    { "id": "AC-1", "description": "Document the new workflow." },
-    { "id": "AC-2", "description": "Run the documented focused checks." }
-  ],
-  "planReference": "plans/plan.md"
-}
-```
-
-`goalId` is optional; when omitted, the extension creates a stable ID. A branch
-may have only one active goal. Use `revise` rather than replacing an active
-goal. A goal ID cannot be reused anywhere in that raw branch lineage, including
-a completed or abandoned snapshot; create the replacement with a new ID.
-
-Record direct evidence with `agent_goal_record` and no job ID:
-
-```json
-{
-  "expectedRevision": 1,
-  "evidence": {
-    "requirementIds": ["AC-2"],
-    "reference": "artifact:focused-checks",
-    "description": "Focused deterministic checks passed."
-  }
-}
-```
-
-A record is an explicit parent acceptance action. A checklist mark, child
-summary, or finished process does not satisfy a requirement by itself.
-
-## Goal Operations
-
-| Tool | Required root fields | Result |
-| --- | --- | --- |
-| `agent_goal_set` | objective, constraints, requirements | Creates a new active goal. |
-| `agent_goal` | None; only optional `finalAudit` | Reads branch state and related-job observations without appending state. |
-| `agent_goal_revise` | expectedRevision and full replacement definition | Creates the next revision and clears current acceptance. |
-| `agent_goal_record` | expectedRevision and evidence and/or disposition | Records direct evidence, current-revision delegated evidence, and/or an adjudication. |
-| `agent_goal_reaccept` | expectedRevision, branch-owned terminal jobId, evidence | Explicitly accepts an older delegated result using its trusted frozen binding. |
-| `agent_goal_complete` | expectedRevision | Closes only when structural completion checks pass. |
-| `agent_goal_abandon` | expectedRevision, reason | Closes without changing independent jobs. |
-
-`agent_goal` accepts `finalAudit: true`. It schedules one final-audit reminder
-for the next existing model request but does not append a goal entry.
-
-Completion requires all current requirements to have accepted evidence, no
-related job to be active, and no related terminal result to remain
-unadjudicated. The structural check does not replace parent review of the cited
-evidence.
-
-A revision preserves historical evidence and dispatched job snapshots but makes
-old acceptance historical. Requirement IDs are stable audit IDs: an ID cannot
-later describe an unrelated requirement, including after an intermediate
-revision removes it.
-
-## Delegated Workflow
-
-Delegate for parallelism, context isolation, or independent review value, not
-complexity or file count alone. Implementers need approved scope and an
-implementation brief with acceptance criteria and checks. Existing explicit task
-authorization covers routine scoped edits, tests, accepted remediation, and known
-managed deployment without repeated per-file approval. Clarify missing
-authorization or material new scope; an audit-only request does not authorize
-implementation. The AGENTS.md safety and dependency rules remain authoritative.
-
-A goal-bound delegated task uses `subagent_start_bound`:
-
-```json
-{
-  "agent": "reviewer",
-  "task": "Review the current implementation against AC-1.",
-  "summary": "Review AC-1 evidence",
-  "model": "provider/model",
-  "goalBinding": {
-    "expectedRevision": 2,
-    "requirementIds": ["AC-1"],
-    "assignment": "Review AC-1 evidence and report findings.",
-    "constraints": ["Do not modify files.", "Stay within AC-1."],
-    "completionConditions": ["Cite inspected evidence.", "Report blocking findings." ]
-  }
-}
-```
-
-Binding text uses Unicode code points: `assignment` is at most 1024 code
-points; every constraint and completion condition is at most 256 code points.
-There may be at most eight constraints and eight completion conditions. The
-independent UTF-8 budgets are 4096 bytes for the assignment and 8192 bytes for
-each list, so valid ASCII, Chinese, and supplementary-character inputs at the
-published per-item limits remain valid. Values are rejected rather than
-truncated.
-
-The binding is validated against the active branch goal and frozen into:
-
-- Optional, versioned job metadata with goal ID, dispatched revision, relevant
-  requirement IDs, concise assignment, constraints, and completion conditions.
-- A per-job read-only runtime context file. Its exact path is supplied only to
-  that child in `PI_MULTI_AGENT_GOAL_CONTEXT_PATH`; it also retains the full
-  original task assignment.
-
-The role prompt remains a system prompt and the full task remains the initial
-user message. Root-goal revisions never rewrite a running child's snapshot.
-Running RPC scouts accept supplemental messages only while the frozen binding
-still matches the active goal; messages cannot replace that binding or task.
-
-`subagent_start` and `subagent_start_many` are independent of goal state: they
-work with no goal or a completed goal and never attach a goal binding. Use one
-of the bound names only when the work is explicitly assigned to active goal
-requirements.
-
-After a related job reaches a terminal state, the parent retrieves its result
-and explicitly records a disposition of `accepted`, `rejected`, or
-`superseded` and, where appropriate, requirement evidence. A disposition alone
-does not satisfy a requirement. Job IDs are accepted only when a retained
-a retained successful fixed launch result (including follow-up and resume) on the current branch established
-ownership. Historical retained `subagent` `action: "start"` results remain
-readable as ownership evidence, but lifecycle observations, historical
-`agent_goal` queries, fixed goal mutation results and send receipts do not establish ownership.
-
-When evidence comes from a child dispatched on an older goal revision, use
-`agent_goal_reaccept` after reviewing the terminal result against the current
-revision. The adapter reads the source revision from the validated frozen binding, rejects current or future bindings, and records
-both dispatched and accepted revisions in the audit snapshot. `record` rejects
-older delegated evidence, and direct evidence cannot use `reaccept`.
-
-## Branches And Reminders
-
-Goal snapshots are versioned `custom` session entries with custom type
-`multi-agent-goal`. Pi keeps them on the raw active branch and excludes them
-from normal model context. This lets state reconstruct after compaction, resume,
-fork, and tree navigation without creating a second database. A branch before
-the goal entry has no goal.
-
-The main session receives one request-local reminder only after a relevant
-boundary:
-
-- Goal creation or revision.
-- Successful goal-bound dispatch.
-- Related result retrieval or an acceptance record.
-- Compaction, resume, fork, or tree recovery.
-- An explicit final audit.
-
-Several boundaries before the next model request coalesce into one reminder.
-Ordinary requests receive unchanged messages. The reminder is neither persisted
-as a session message nor allowed to create another model turn. If request
-preparation or a provider attempt fails, the pending event remains available to
-the retry; a completed model turn is the only event that consumes it.
-
-An optional completed-model-turn fallback is disabled by default. Set
-`PI_MULTI_AGENT_GOAL_REMINDER_TURNS` to a decimal integer from `1` through
-`10000` to enable it. It counts completed model turns since the last delivered
-reminder; provider retries, status/wait observations, and wall-clock time do
-not advance it. Fallback reminders cap at 4096 UTF-8 bytes; event reminders cap
-at 8192 bytes.
-
-A bound child follows the same event-driven policy using only its own frozen
-context. Legacy jobs without a binding and no-goal branches receive no goal
-reminder.
-
-## Parent-Owned Progress
-
-Plans own design, scope, acceptance, key decisions, and approval. Runtime goal
-and job records own execution status and accepted evidence; they never write
-`plans/plan.md`, a todo file, or a shared checklist. The parent references runtime
-records at meaningful plan checkpoints without mirroring every job, status, or
-counter. A plan checklist does not silently accept a runtime requirement.
+Previous sessions keep their launch receipts and job records. A successful
+retained launch of a previously bound job still establishes branch ownership
+for lifecycle operations and stats. An eligible source can be continued through
+`subagent_followup` or `subagent_resume` with a fresh assignment and the usual
+role, workspace, stop-proof, and authorization checks. Historical Goal snapshots
+are inert, and retired synthetic reminders are stripped from model requests.
 
 ## Strict Workflow Boundaries
 
 In strict mode, parent reads, searches, and bounded static inspection remain
 available during delegation through the independent security gate. Native
 `write` and `edit` calls to project files require a valid frozen task grant.
-Known orchestration and goal tools route to their own validators, and unknown
+Known orchestration tools route to their own validators, and unknown
 tools fail closed.
 
 The parent applies shared-workspace conflict checks to Bash, PowerShell, and
